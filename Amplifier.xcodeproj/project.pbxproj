@@ -286,7 +286,7 @@
 				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 xzyqrn";
 				INFOPLIST_KEY_NSAudioCaptureUsageDescription = "xzyqrn amp records everything playing to the selected output, including other apps, unless Bass only is on.";
 				INFOPLIST_KEY_NSCameraUsageDescription = "xzyqrn amp uses the camera when you record a video take. Audio still comes from the amp, not the camera microphone.";
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "xzyqrn amp needs the microphone / iRig input so it can hear your bass.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "xzyqrn amp uses audio input to monitor your instrument or drum module.";
 				INFOPLIST_KEY_NSPrincipalClass = NSApplication;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -321,7 +321,7 @@
 				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 xzyqrn";
 				INFOPLIST_KEY_NSAudioCaptureUsageDescription = "xzyqrn amp records everything playing to the selected output, including other apps, unless Bass only is on.";
 				INFOPLIST_KEY_NSCameraUsageDescription = "xzyqrn amp uses the camera when you record a video take. Audio still comes from the amp, not the camera microphone.";
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "xzyqrn amp needs the microphone / iRig input so it can hear your bass.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "xzyqrn amp uses audio input to monitor your instrument or drum module.";
 				INFOPLIST_KEY_NSPrincipalClass = NSApplication;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",

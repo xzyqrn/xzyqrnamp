@@ -5,9 +5,19 @@ struct TransportBar: View {
     @State private var showTakes = false
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            singleRow
-            wrappedRows
+        Group {
+            if session.ampMode == .drums {
+                HStack {
+                    recordSection
+                    Spacer(minLength: 12)
+                    takesButton
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    singleRow
+                    wrappedRows
+                }
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 16)
@@ -139,16 +149,14 @@ struct TransportBar: View {
                 )
             }
             .buttonStyle(.plain)
-            .disabled((!session.isRunning && !session.isRecording) || session.isFinishingRecording)
-            .opacity(session.isRunning || session.isRecording || session.isFinishingRecording ? 1 : 0.45)
+            .disabled((!session.canRecord && !session.isRecording) || session.isFinishingRecording)
+            .opacity(session.canRecord || session.isRecording || session.isFinishingRecording ? 1 : 0.45)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text(session.isFinishingRecording ? "Finishing" : elapsed)
-                    .font(AmpTheme.mono(16, weight: .semibold))
-                    .foregroundStyle(session.isRecording ? AmpTheme.danger : AmpTheme.text)
-                VUMeter(level: session.isRecording ? session.recordPeak : 0, clip: session.recordPeak > 0.95, label: "REC")
-                    .frame(width: 140)
-            }
+            RecordingMeter(
+                metrics: session.liveMetrics,
+                isRecording: session.isRecording,
+                isFinishing: session.isFinishingRecording
+            )
 
             RecordModePicker(
                 selection: Binding(
@@ -157,6 +165,9 @@ struct TransportBar: View {
                 ),
                 enabled: !session.isRecording && !session.isFinishingRecording
             )
+            if session.recordMode == .video {
+                VideoSourceMenu()
+            }
         }
     }
 
@@ -167,39 +178,59 @@ struct TransportBar: View {
             }
             .help("Off records everything playing to the selected output, including other apps. On records processed bass only. Applies to both audio and video takes.")
 
-            Button {
-                session.takes = RecordingStore.loadAll()
-                showTakes.toggle()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "list.bullet")
-                    Text("Takes")
-                    Text("\(session.takes.count)")
-                        .font(AmpTheme.mono(10))
-                        .foregroundStyle(AmpTheme.faint)
-                }
-            }
-            .buttonStyle(StudioButton())
-            .popover(isPresented: $showTakes, arrowEdge: .top) {
-                TakesList()
-                    .environmentObject(session)
-                    .frame(width: 380, height: 280)
-            }
+            takesButton
         }
     }
 
-    private var elapsed: String {
-        let t = session.recordElapsed
-        let m = Int(t) / 60
-        let s = Int(t) % 60
-        let cs = Int((t - floor(t)) * 100)
-        return String(format: "%02d:%02d.%02d", m, s, cs)
+    private var takesButton: some View {
+        Button {
+            session.takes = RecordingStore.loadAll()
+            showTakes.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "list.bullet")
+                Text("Takes")
+                Text("\(session.takes.count)")
+                    .font(AmpTheme.mono(10))
+                    .foregroundStyle(AmpTheme.faint)
+            }
+        }
+        .buttonStyle(StudioButton())
+        .popover(isPresented: $showTakes, arrowEdge: .top) {
+            TakesList()
+                .environmentObject(session)
+                .frame(width: 380, height: 280)
+        }
     }
 
     private var sectionDivider: some View {
         Rectangle()
             .fill(AmpTheme.line)
             .frame(width: 1, height: 48)
+    }
+}
+
+private struct RecordingMeter: View {
+    let metrics: AmpLiveMetrics
+    let isRecording: Bool
+    let isFinishing: Bool
+
+    var body: some View {
+        let recording = metrics.recording
+        VStack(alignment: .leading, spacing: 6) {
+            Text(isFinishing ? "Finishing" : formattedElapsed(recording.elapsed))
+                .font(AmpTheme.mono(16, weight: .semibold))
+                .foregroundStyle(isRecording ? AmpTheme.danger : AmpTheme.text)
+            VUMeter(level: isRecording ? recording.peak : 0, clip: recording.peak > 0.95, label: "REC")
+                .frame(width: 140)
+        }
+    }
+
+    private func formattedElapsed(_ t: TimeInterval) -> String {
+        let minutes = Int(t) / 60
+        let seconds = Int(t) % 60
+        let centiseconds = Int((t - floor(t)) * 100)
+        return String(format: "%02d:%02d.%02d", minutes, seconds, centiseconds)
     }
 }
 
@@ -217,7 +248,9 @@ private struct TakesList: View {
                     .buttonStyle(StudioButton())
             }
             if session.takes.isEmpty {
-                Text("No recordings yet. Power on and hit REC.")
+                Text(session.ampMode == .drums
+                     ? "No recordings yet. Start monitoring and hit REC."
+                     : "No recordings yet. Power on and hit REC.")
                     .font(AmpTheme.caption(12))
                     .foregroundStyle(AmpTheme.muted)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)

@@ -29,10 +29,12 @@ struct PracticeLabView: View {
         .preferredColorScheme(.dark)
         .frame(minWidth: 1040, minHeight: 720)
         .overlay(alignment: .bottomTrailing) {
-            DraggableCameraPreviewHost(placementID: "lab", bottomReserve: 16)
+            if amp.ampMode == .bass {
+                VideoPreviewHost(placementID: "lab", bottomReserve: 16)
+            }
         }
         .onAppear {
-            if amp.recordMode == .video {
+            if amp.ampMode == .bass && amp.recordMode == .video {
                 Task { await amp.prepareVideoMode(presentErrors: false) }
             }
         }
@@ -94,10 +96,11 @@ struct PracticeLabView: View {
                 HStack {
                     Button(amp.isRunning ? "Power off" : "Power on") { amp.togglePower() }
                         .buttonStyle(StudioButton(prominent: !amp.isRunning))
+                        .disabled(amp.ampMode != .bass)
                     LEDToggle(isOn: $amp.bypass, title: amp.bypass ? "Bypass" : "Live") { amp.pushAllParams() }
                 }
                 HStack {
-                    LevelPills(input: amp.inputPeak, output: amp.outputPeak, inClip: amp.inputClip, outClip: amp.outputClip)
+                    LevelPills(metrics: amp.liveMetrics)
                 }
             }
         }
@@ -127,6 +130,7 @@ struct PracticeLabView: View {
                 HStack {
                     Button(amp.beatOn ? "Stop beat" : "Play beat") { amp.toggleBeat() }
                         .buttonStyle(StudioButton(prominent: amp.beatOn))
+                        .disabled(amp.ampMode != .bass)
                     Button("Tap") { amp.tapBeatTempo() }
                         .buttonStyle(StudioButton())
                 }
@@ -145,7 +149,7 @@ struct PracticeLabView: View {
                         amp.pushAllParams()
                     }
                 }
-                TunerDisplay(hz: amp.tunerHz, confidence: amp.tunerConfidence, isRunning: amp.isRunning)
+                LiveTunerDisplay(metrics: amp.liveMetrics, isRunning: amp.isRunning)
                 Text(amp.isRunning ? "Listening to your live bass input" : "Power on the rig to tune")
                     .font(AmpTheme.caption(10))
                     .foregroundStyle(AmpTheme.faint)
@@ -213,14 +217,10 @@ struct PracticeLabView: View {
                         get: { amp.recordMode },
                         set: { amp.setRecordMode($0) }
                     ),
-                    enabled: !amp.isRecording && !amp.isFinishingRecording
+                    enabled: amp.ampMode == .bass && !amp.isRecording && !amp.isFinishingRecording
                 )
-                if amp.recordMode == .video {
-                    Text(amp.cameraPreviewOn
-                         ? "Camera preview is floating — drag it anywhere."
-                         : "Choose Video to preview the camera. Audio still records bass only or the full mix.")
-                        .font(AmpTheme.caption(9))
-                        .foregroundStyle(AmpTheme.faint)
+                if amp.ampMode == .bass && amp.recordMode == .video {
+                    VideoSourceMenu()
                 }
                 Button(amp.isFinishingRecording
                        ? "Finishing video…"
@@ -228,10 +228,11 @@ struct PracticeLabView: View {
                     amp.toggleRecord()
                 }
                     .buttonStyle(StudioButton(prominent: amp.isRecording))
-                    .disabled((!amp.isRunning && !amp.isRecording) || amp.isFinishingRecording)
+                    .disabled(amp.ampMode != .bass || (!amp.isRunning && !amp.isRecording) || amp.isFinishingRecording)
                 LEDToggle(isOn: $amp.recordBassOnly, title: "Bass only") {
                     amp.applyRecordSource()
                 }
+                .disabled(amp.ampMode != .bass)
                 .help("Off records everything playing to the selected output, including other apps. On records processed bass only. Applies to both audio and video takes.")
                 Text(amp.recordBassOnly
                      ? "Records processed bass only — no click, no other apps."

@@ -49,6 +49,7 @@ bool AmpProcessorHasIR(void *p);
 
 void AmpProcessorReset(void *p, double sampleRate, int maxBlock);
 void AmpProcessorProcess(void *p, const float *input, float *output, int frames);
+int AmpProcessorNoiseReductionLatencyFrames(void);
 
 void AmpProcessorSetInputGainDb(void *p, float db);
 void AmpProcessorSetOutputGainDb(void *p, float db);
@@ -120,6 +121,7 @@ int AmpAudioFIFOWrite(void *fifo, const float *samples, int frames);
 int AmpAudioFIFORead(void *fifo, float *samples, int frames);
 int AmpAudioFIFOAvailable(void *fifo);
 AmpAudioFIFOStats AmpAudioFIFOGetStats(void *fifo);
+int AmpAudioFIFOTargetFrames(int outputFrames, int inputBufferFrames, bool sharedClock);
 // Shared-clock duplex should read 1:1. Separate devices may steal or skip
 // one sample per block only after a persistent queue error; never jump by
 // several percent in a single callback.

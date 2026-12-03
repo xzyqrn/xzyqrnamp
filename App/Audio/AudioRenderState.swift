@@ -6,8 +6,10 @@ import Foundation
 final class AudioRenderState: @unchecked Sendable {
     let processor: UnsafeMutableRawPointer
     let capacity: Int
-    let capture: UnsafeMutablePointer<Float>
-    let work: UnsafeMutablePointer<Float>
+    // Input and output callbacks may overlap on separate devices.
+    private let mixdownBuffer: UnsafeMutablePointer<Float>
+    private let capture: UnsafeMutablePointer<Float>
+    private let work: UnsafeMutablePointer<Float>
     let fifo: UnsafeMutableRawPointer
     let beatPlayer: BeatPlayer
     let recorder: Recorder
@@ -15,7 +17,7 @@ final class AudioRenderState: @unchecked Sendable {
     private let inputChannelPtr: UnsafeMutablePointer<Int32>
     private let sharedClock: Bool
     private var persistentQueueError = 0
-    private let preRollFrames: Int
+    private let inputBufferFrames: Int
     private var isPrimed = false
     private var fadeInFrames = 0
     private var lastInputSample: Float = 0
@@ -29,7 +31,7 @@ final class AudioRenderState: @unchecked Sendable {
         beatPlayer: BeatPlayer,
         recorder: Recorder,
         capacity: Int = 32_768,
-        preRollFrames: Int = 256,
+        inputBufferFrames: Int,
         engineSampleRate: Double = 48000,
         inputChannel: Int = 0,
         sharedClock: Bool = false
@@ -40,19 +42,23 @@ final class AudioRenderState: @unchecked Sendable {
         self.capacity = capacity
         self.engineSampleRate = engineSampleRate
         self.sharedClock = sharedClock
-        self.preRollFrames = max(128, min(preRollFrames, capacity / 4))
+        self.inputBufferFrames = min(capacity, max(1, inputBufferFrames))
         inputChannelPtr = .allocate(capacity: 1)
         inputChannelPtr.initialize(to: Int32(inputChannel))
+        mixdownBuffer = .allocate(capacity: capacity)
         capture = .allocate(capacity: capacity)
         work = .allocate(capacity: capacity)
         fifo = AmpAudioFIFOCreate(Int32(capacity))!
+        mixdownBuffer.initialize(repeating: 0, count: capacity)
         capture.initialize(repeating: 0, count: capacity)
         work.initialize(repeating: 0, count: capacity)
     }
 
     deinit {
+        mixdownBuffer.deinitialize(count: capacity)
         capture.deinitialize(count: capacity)
         work.deinitialize(count: capacity)
+        mixdownBuffer.deallocate()
         capture.deallocate()
         work.deallocate()
         inputChannelPtr.deinitialize(count: 1)
@@ -86,60 +92,60 @@ final class AudioRenderState: @unchecked Sendable {
             switch inputChannel {
             case 1:
                 if let src = ch1 ?? ch0 {
-                    memcpy(capture, src, frames * MemoryLayout<Float>.size)
+                    memcpy(mixdownBuffer, src, frames * MemoryLayout<Float>.size)
                 }
             case 2:
                 if let s0 = ch0, let s1 = ch1 {
                     for i in 0..<frames {
-                        capture[i] = (s0[i] + s1[i]) * 0.5
+                        mixdownBuffer[i] = (s0[i] + s1[i]) * 0.5
                     }
                 } else if let s0 = ch0 {
-                    memcpy(capture, s0, frames * MemoryLayout<Float>.size)
+                    memcpy(mixdownBuffer, s0, frames * MemoryLayout<Float>.size)
                 }
             case 3:
                 if let s0 = ch0, let s1 = ch1 {
                     copyAutoChannel(left: s0, right: s1, frames: frames)
                 } else if let s0 = ch0 {
-                    memcpy(capture, s0, frames * MemoryLayout<Float>.size)
+                    memcpy(mixdownBuffer, s0, frames * MemoryLayout<Float>.size)
                 }
             default:
                 if let src = ch0 {
-                    memcpy(capture, src, frames * MemoryLayout<Float>.size)
+                    memcpy(mixdownBuffer, src, frames * MemoryLayout<Float>.size)
                 }
             }
         } else if let buffer = abl.first, let data = buffer.mData?.assumingMemoryBound(to: Float.self) {
             let channels = Int(max(1, buffer.mNumberChannels))
             if channels == 1 {
-                memcpy(capture, data, frames * MemoryLayout<Float>.size)
+                memcpy(mixdownBuffer, data, frames * MemoryLayout<Float>.size)
             } else {
                 switch inputChannel {
                 case 1:
                     let offset = channels > 1 ? 1 : 0
                     for frame in 0..<frames {
-                        capture[frame] = data[frame * channels + offset]
+                        mixdownBuffer[frame] = data[frame * channels + offset]
                     }
                 case 2:
                     if channels > 1 {
                         for frame in 0..<frames {
-                            capture[frame] = (data[frame * channels] + data[frame * channels + 1]) * 0.5
+                            mixdownBuffer[frame] = (data[frame * channels] + data[frame * channels + 1]) * 0.5
                         }
                     } else {
-                        memcpy(capture, data, frames * MemoryLayout<Float>.size)
+                        memcpy(mixdownBuffer, data, frames * MemoryLayout<Float>.size)
                     }
                 case 3:
                     if channels > 1 {
                         copyAutoInterleaved(data, channels: channels, frames: frames)
                     } else {
-                        memcpy(capture, data, frames * MemoryLayout<Float>.size)
+                        memcpy(mixdownBuffer, data, frames * MemoryLayout<Float>.size)
                     }
                 default:
                     for frame in 0..<frames {
-                        capture[frame] = data[frame * channels]
+                        mixdownBuffer[frame] = data[frame * channels]
                     }
                 }
             }
         }
-        _ = AmpAudioFIFOWrite(fifo, capture, Int32(frames))
+        _ = AmpAudioFIFOWrite(fifo, mixdownBuffer, Int32(frames))
     }
 
     func render(_ list: UnsafeMutablePointer<AudioBufferList>, frames: Int) {
@@ -152,9 +158,10 @@ final class AudioRenderState: @unchecked Sendable {
             return
         }
 
+        let available = Int(AmpAudioFIFOAvailable(fifo))
+        let target = min(capacity, Int(AmpAudioFIFOTargetFrames(Int32(frames), Int32(inputBufferFrames), sharedClock)))
         if !isPrimed {
-            let required = min(capacity / 4, max(preRollFrames, frames * 2))
-            guard Int(AmpAudioFIFOAvailable(fifo)) >= required else {
+            guard available >= target else {
                 for buffer in abl {
                     if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
                 }
@@ -165,8 +172,6 @@ final class AudioRenderState: @unchecked Sendable {
             consecutiveStarves = 0
         }
 
-        let available = Int(AmpAudioFIFOAvailable(fifo))
-        let target = max(preRollFrames, frames * 2)
         var requestedFrames = Int(AmpAudioFIFORequestFrames(Int32(available), Int32(frames), Int32(target), sharedClock))
         if !sharedClock {
             let error = available - target
@@ -240,7 +245,7 @@ final class AudioRenderState: @unchecked Sendable {
 
     private func copyAutoChannel(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frames: Int) {
         let src = pickAutoSource(left: left, right: right, frames: frames)
-        memcpy(capture, src, frames * MemoryLayout<Float>.size)
+        memcpy(mixdownBuffer, src, frames * MemoryLayout<Float>.size)
     }
 
     private func copyAutoInterleaved(_ data: UnsafePointer<Float>, channels: Int, frames: Int) {
@@ -253,7 +258,7 @@ final class AudioRenderState: @unchecked Sendable {
         updateAutoPick(e0: e0 / Float(frames), e1: e1 / Float(frames))
         let offset = autoUseRight ? 1 : 0
         for frame in 0..<frames {
-            capture[frame] = data[frame * channels + offset]
+            mixdownBuffer[frame] = data[frame * channels + offset]
         }
     }
 

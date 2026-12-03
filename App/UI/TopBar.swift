@@ -3,14 +3,17 @@ import SwiftUI
 struct TopBar: View {
     @EnvironmentObject private var session: AmpSession
     @Environment(\.openWindow) private var openWindow
+    @Binding var mode: AmpSession.AmpMode
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 14) {
                 brand
                 Spacer(minLength: 12)
-                ioChips.fixedSize(horizontal: true, vertical: false)
-                latencyBlock
+                if mode == .bass {
+                    ioChips.fixedSize(horizontal: true, vertical: false)
+                    latencyBlock
+                }
                 actionCluster
             }
             VStack(alignment: .leading, spacing: 10) {
@@ -19,10 +22,12 @@ struct TopBar: View {
                     Spacer(minLength: 8)
                     actionCluster
                 }
-                HStack(spacing: 12) {
-                    ioChips
-                    Spacer(minLength: 8)
-                    latencyBlock
+                if mode == .bass {
+                    HStack(spacing: 12) {
+                        ioChips
+                        Spacer(minLength: 8)
+                        latencyBlock
+                    }
                 }
             }
         }
@@ -41,15 +46,17 @@ struct TopBar: View {
                     .font(AmpTheme.display(22, weight: .bold))
                     .tracking(1.2)
                     .foregroundStyle(AmpTheme.text)
-                Text("AMP")
+                Text(mode == .bass ? "BASS AMP" : "DRUM AMP")
                     .font(AmpTheme.display(22, weight: .bold))
                     .tracking(3)
                     .foregroundStyle(AmpTheme.accent)
             }
-            Text(session.status)
-                .font(AmpTheme.mono(11))
-                .foregroundStyle(AmpTheme.muted)
-                .lineLimit(1)
+            if mode == .bass {
+                Text(session.status)
+                    .font(AmpTheme.mono(11))
+                    .foregroundStyle(AmpTheme.muted)
+                    .lineLimit(1)
+            }
         }
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -78,28 +85,64 @@ struct TopBar: View {
 
     private var actionCluster: some View {
         HStack(spacing: 10) {
-            PowerButton(isOn: session.isRunning, action: session.togglePower)
+            if mode == .bass {
+                PowerButton(isOn: session.isRunning, action: session.togglePower)
 
-            LEDToggle(isOn: $session.bypass, title: session.bypass ? "Bypass" : "Live") {
-                session.pushAllParams()
+                LEDToggle(isOn: $session.bypass, title: session.bypass ? "Bypass" : "Live") {
+                    session.pushAllParams()
+                }
             }
 
-            Menu {
-                Button("Practice Lab") { openWindow(id: "practice") }
-                Button("Bass Method") { openWindow(id: "bass-method") }
-                Button("Bass Tabs") { openWindow(id: "tabs") }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "music.note.house")
-                    Text("STUDIO")
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8, weight: .bold))
-                }
-                .font(AmpTheme.label(10))
-                .tracking(1.2)
+            Picker("Amp mode", selection: $mode) {
+                Text("Bass Amp").tag(AmpSession.AmpMode.bass)
+                Text("Drum Amp").tag(AmpSession.AmpMode.drums)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .help("Switch amp in this window")
+
+            studioMenu
+            settingsLink
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var studioMenu: some View {
+        Menu {
+            Button("Practice Lab") { openWindow(id: "practice") }
+            Button("Bass Method") { openWindow(id: "bass-method") }
+            Button("Bass Tabs") { openWindow(id: "tabs") }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "music.note.house")
+                Text("STUDIO")
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+            }
+            .font(AmpTheme.label(10))
+            .tracking(1.2)
+            .foregroundStyle(AmpTheme.text)
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .background(AmpTheme.surfaceRaised)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(AmpTheme.line, lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Open Practice Lab, lessons, or bass tabs")
+    }
+
+    private var settingsLink: some View {
+        SettingsLink {
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(AmpTheme.text)
-                .padding(.horizontal, 9)
-                .frame(height: 28)
+                .frame(width: 28, height: 28)
                 .background(AmpTheme.surfaceRaised)
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .overlay(
@@ -107,28 +150,9 @@ struct TopBar: View {
                         .strokeBorder(AmpTheme.line, lineWidth: 1)
                         .allowsHitTesting(false)
                 )
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("Open Practice Lab, lessons, or bass tabs")
-
-            SettingsLink {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(AmpTheme.text)
-                    .frame(width: 28, height: 28)
-                    .background(AmpTheme.surfaceRaised)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(AmpTheme.line, lineWidth: 1)
-                            .allowsHitTesting(false)
-                    )
-            }
-            .buttonStyle(.plain)
-            .help("Input, output, buffer size")
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .buttonStyle(.plain)
+        .help("Bass audio and recording settings")
     }
 }
 

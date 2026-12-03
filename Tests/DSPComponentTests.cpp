@@ -387,6 +387,34 @@ void testTunerLowE() {
     expect(tuner.conf() > 0.5f, "low E tuner reading must report useful confidence");
 }
 
+void testTunerNoteChangeAfterSilence() {
+    constexpr int blockSize = 128;
+    Tuner tuner;
+    tuner.setSampleRate(kSampleRate);
+    float block[blockSize];
+    for (int offset = 0; offset < 114 * blockSize; offset += blockSize) {
+        for (int i = 0; i < blockSize; ++i)
+            block[i] = static_cast<float>(0.2 * std::sin(2.0 * M_PI * 110.0 * (offset + i) / kSampleRate));
+        tuner.feed(block, blockSize);
+    }
+    expect(std::fabs(tuner.frequency() - 110.0f) < 2.0f, "tuner must acquire the first note");
+
+    const float silence[blockSize] = {};
+    for (int offset = 0; offset < 5760; offset += blockSize)
+        tuner.feed(silence, blockSize);
+
+    for (int offset = 0; offset < kFrames; offset += blockSize) {
+        for (int i = 0; i < blockSize; ++i)
+            block[i] = static_cast<float>(0.2 * std::sin(2.0 * M_PI * 55.0 * (offset + i) / kSampleRate));
+        tuner.feed(block, blockSize);
+        const float reading = tuner.frequency();
+        expect(reading == 0.0f || std::fabs(reading - 55.0f) < 2.0f,
+               "tuner must discard the old note before acquiring a different note");
+    }
+    expect(std::fabs(tuner.frequency() - 55.0f) < 2.0f && tuner.conf() > 0.5f,
+           "tuner must acquire the new note after silence");
+}
+
 void testTuner() {
     auto signal = bassSignal(0.2f);
     Tuner tuner;
@@ -396,7 +424,23 @@ void testTuner() {
         tuner.feed(signal.data() + offset, std::min(128, kFrames - offset));
     expect(std::fabs(tuner.frequency() - 110.0f) < 2.0f, "tuner must identify A2 near 110 Hz");
     expect(tuner.conf() > 0.5f, "tuner must report useful confidence");
+
+    // The analysis window still contains part of the note just after release.
+    // A correlation pass must not bring that note back during sustained silence.
+    const float silence[128] = {};
+    for (int offset = 0; offset < 5760; offset += 128)
+        tuner.feed(silence, 128);
+    for (int block = 0; block < 24; ++block) {
+        tuner.feed(silence, 128);
+        expect(tuner.frequency() == 0.0f && tuner.conf() == 0.0f,
+               "tuner must keep the reading clear after 120 ms of silence");
+    }
+    for (int offset = 0; offset < kFrames; offset += 128)
+        tuner.feed(signal.data() + offset, std::min(128, kFrames - offset));
+    expect(std::fabs(tuner.frequency() - 110.0f) < 2.0f && tuner.conf() > 0.5f,
+           "tuner must reacquire A2 after silence");
     testTunerLowE();
+    testTunerNoteChangeAfterSilence();
 }
 
 void testResampler() {

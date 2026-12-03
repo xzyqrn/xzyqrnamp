@@ -49,6 +49,16 @@ struct BassOpenString: Identifiable, Equatable {
     ]
 }
 
+struct LiveTunerDisplay: View {
+    let metrics: AmpLiveMetrics
+    let isRunning: Bool
+
+    var body: some View {
+        let pitch = metrics.pitch
+        TunerDisplay(hz: pitch.hz, confidence: pitch.confidence, isRunning: isRunning)
+    }
+}
+
 struct TunerDisplay: View {
     var hz: Double
     var confidence: Double

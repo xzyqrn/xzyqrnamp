@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Accelerate/Accelerate.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -17,16 +19,8 @@ public:
     }
 
     void reset() {
-        write = 0;
-        dsHold = 0;
-        dsAcc = 0;
-        dsCount = 0;
-        filled = false;
-        samplesSince = 0;
+        discardWindow();
         quietSamples = 0;
-        std::fill(buf.begin(), buf.end(), 0.0f);
-        std::fill(ordered.begin(), ordered.end(), 0.0f);
-        std::fill(correlations.begin(), correlations.end(), 0.0f);
         hz.store(0.0f);
         confidence.store(0.0f);
     }
@@ -47,18 +41,21 @@ public:
                 samplesSince += 1;
             }
         }
-        if (peak < kSilencePeak) {
+        const int releaseFrames = (int)(sampleRate * 0.12);
+        if (peak >= kSilencePeak) {
+            quietSamples = 0;
+        } else if (quietSamples < releaseFrames) {
             quietSamples += n;
-            if (quietSamples >= (int)(sampleRate * 0.12)) {
+            if (quietSamples >= releaseFrames) {
+                discardWindow();
                 hz.store(0.0f, std::memory_order_relaxed);
                 confidence.store(0.0f, std::memory_order_relaxed);
             }
-        } else {
-            quietSamples = 0;
         }
         if (filled && samplesSince >= hop) {
             samplesSince = 0;
-            analyze();
+            if (quietSamples < releaseFrames)
+                analyze();
         }
     }
 
@@ -79,13 +76,20 @@ private:
     int quietSamples = 0;
     int dsCount = 0;
     float dsAcc = 0;
-    int dsHold = 0;
     bool filled = false;
     std::vector<float> buf = std::vector<float>(kSize, 0.0f);
     std::vector<float> ordered = std::vector<float>(kSize, 0.0f);
     std::vector<float> correlations = std::vector<float>(kSize / 2, 0.0f);
     std::atomic<float> hz{0};
     std::atomic<float> confidence{0};
+
+    void discardWindow() {
+        write = 0;
+        dsAcc = 0;
+        dsCount = 0;
+        filled = false;
+        samplesSince = 0;
+    }
 
     void analyze() {
         for (int i = 0; i < kSize; ++i)
@@ -109,18 +113,16 @@ private:
 
         float bestCorr = 0;
         int bestLag = 0;
+        const float *a = ordered.data();
         for (int lag = minLag; lag < maxLag; ++lag) {
             float acc = 0;
             float energyA = 0;
             float energyB = 0;
             const int count = kSize - lag;
-            const float *a = ordered.data();
-            const float *b = ordered.data() + lag;
-            for (int i = 0; i < count; ++i) {
-                acc += a[i] * b[i];
-                energyA += a[i] * a[i];
-                energyB += b[i] * b[i];
-            }
+            const float *b = a + lag;
+            vDSP_dotpr(a, 1, b, 1, &acc, count);
+            vDSP_svesq(a, 1, &energyA, count);
+            vDSP_svesq(b, 1, &energyB, count);
             const float denom = std::sqrt(energyA * energyB);
             const float corr = denom > 1.0e-12f ? acc / denom : 0.0f;
             correlations[lag] = corr;

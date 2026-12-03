@@ -6,10 +6,11 @@ struct XzyqrnAmpApp: App {
     @StateObject private var bassMethod = BassMethodLibrary()
     @StateObject private var tabs = TabLibraryStore()
     @StateObject private var practice = PracticeSessionStore()
+    @StateObject private var drums = DrumAmpSession()
 
     var body: some Scene {
-        WindowGroup {
-            AmpView()
+        Window("xzyqrn amp", id: "amp") {
+            AmpWorkspace(drums: drums)
                 .environmentObject(session)
         }
         .windowStyle(.hiddenTitleBar)

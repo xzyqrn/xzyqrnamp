@@ -27,17 +27,10 @@ struct AmpPanel: View {
                           ? "Unmute the amp output"
                           : "Mute the amp while you tune. The beat keeps playing.")
                 }
-                TunerDisplay(
-                    hz: session.tunerHz,
-                    confidence: session.tunerConfidence,
-                    isRunning: session.isRunning
-                )
+                LiveTunerDisplay(metrics: session.liveMetrics, isRunning: session.isRunning)
                 Spacer(minLength: 8)
                 LevelPills(
-                    input: session.inputPeak,
-                    output: session.outputPeak,
-                    inClip: session.inputClip,
-                    outClip: session.outputClip,
+                    metrics: session.liveMetrics,
                     compact: true,
                     onClearClip: { session.clearClips() }
                 )

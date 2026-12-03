@@ -1,8 +1,10 @@
 import AVFoundation
+import CoreImage
 import CoreMedia
 import Foundation
+import ScreenCaptureKit
 
-struct CameraInfo: Identifiable, Hashable {
+struct CameraInfo: Identifiable, Hashable, Sendable {
     let id: String
     let name: String
 }
@@ -13,15 +15,33 @@ enum VideoCaptureResult {
     case failed(String)
 }
 
-/// Camera capture plus realtime mux of the amp's recorded audio into a .mov.
-final class VideoRecorder: NSObject, RecordedAudioSink, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
-    let captureSession = AVCaptureSession()
+/// Composites video sources and writes the result with the amp's recorded audio.
+final class VideoRecorder: NSObject, RecordedAudioSink, SCStreamOutput, @unchecked Sendable {
+    let preview: VideoPreviewFeed
+    let cameraDiscovery = AVCaptureDevice.DiscoverySession(
+        deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera, .deskViewCamera],
+        mediaType: .video,
+        position: .unspecified
+    )
 
     private let sessionQueue = DispatchQueue(label: "com.herojay.Amplifier.camera.session")
     private let writerQueue = DispatchQueue(label: "com.herojay.Amplifier.camera.writer")
-    private let videoOutput = AVCaptureVideoDataOutput()
-    private var deviceInput: AVCaptureDeviceInput?
-    private var currentDeviceID: String?
+    private var cameraCaptures: [String: VideoCameraCapture] = [:]
+
+    // Frame, preview, and writer state are confined to writerQueue.
+    private struct Frame {
+        let buffer: CVPixelBuffer
+        let capturedAt: UInt64
+    }
+
+    private let renderContext = CIContext(options: [.cacheIntermediates: false])
+    private let colorSpace = CGColorSpaceCreateDeviceRGB()
+    private var frames: [VideoSourceID: Frame] = [:]
+    private var cameraTokens: [String: UUID] = [:]
+    private var screenStreamID: ObjectIdentifier?
+    private var layers: [VideoLayer] = []
+    private var frameTimer: DispatchSourceTimer?
+    private var lastPreviewTime: UInt64 = 0
 
     private var writer: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
@@ -32,48 +52,106 @@ final class VideoRecorder: NSObject, RecordedAudioSink, AVCaptureVideoDataOutput
     private var sessionStarted = false
     private var audioFrames: Int64 = 0
     private var videoFrameCount = 0
-    private var firstVideoPTS: CMTime?
+    private var startedAt: UInt64 = 0
     private var sampleRate: Double = 48000
-    private var videoSize = CGSize(width: 1280, height: 720)
 
-    static func cameras() -> [CameraInfo] {
-        let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera, .deskViewCamera],
-            mediaType: .video,
-            position: .unspecified
-        )
-        return discovery.devices.map { CameraInfo(id: $0.uniqueID, name: $0.localizedName) }
+    @MainActor override init() {
+        preview = VideoPreviewFeed()
+        super.init()
     }
 
-    func ensureRunning(deviceID: String?) async throws {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+    func cameras() -> [CameraInfo] {
+        cameraDiscovery.devices.map { CameraInfo(id: $0.uniqueID, name: $0.localizedName) }
+    }
+
+    func configureCameras(_ ids: [String]) async -> [String] {
+        await withCheckedContinuation { continuation in
             sessionQueue.async {
-                do {
-                    try self.configureSession(deviceID: deviceID)
-                    if !self.captureSession.isRunning {
-                        self.captureSession.startRunning()
-                    }
-                    if let device = self.deviceInput?.device {
-                        let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
-                        self.videoSize = CGSize(
-                            width: CGFloat(max(2, Int(dims.width) & ~1)),
-                            height: CGFloat(max(2, Int(dims.height) & ~1))
-                        )
-                    }
-                    cont.resume()
-                } catch {
-                    cont.resume(throwing: error)
-                }
+                continuation.resume(returning: self.setCameras(ids))
             }
         }
     }
 
-    func stopSession() {
-        sessionQueue.async {
-            if self.captureSession.isRunning {
-                self.captureSession.stopRunning()
+    func stopCameras() {
+        sessionQueue.async { _ = self.setCameras([]) }
+    }
+
+    private func setCameras(_ ids: [String]) -> [String] {
+        let devices = cameraDiscovery.devices
+        let disconnected = cameraCaptures.keys.filter { id in
+            !ids.contains(id) || !devices.contains(where: { $0.uniqueID == id })
+                || cameraCaptures[id]?.session.isRunning != true
+        }
+        for id in disconnected {
+            cameraCaptures.removeValue(forKey: id)?.session.stopRunning()
+            writerQueue.async {
+                self.cameraTokens.removeValue(forKey: id)
+                self.frames.removeValue(forKey: .camera(id))
             }
         }
+
+        var failures: [String] = []
+        for id in ids where cameraCaptures[id] == nil {
+            guard let device = devices.first(where: { $0.uniqueID == id }) else { continue }
+            do {
+                let capture = try VideoCameraCapture(device: device, queue: writerQueue) { [weak self] token, buffer in
+                    guard let self, self.cameraTokens[id] == token else { return }
+                    self.receiveFrame(buffer, from: .camera(id))
+                }
+                let token = capture.token
+                writerQueue.async { self.cameraTokens[id] = token }
+                capture.session.startRunning()
+                guard capture.session.isRunning else {
+                    writerQueue.async {
+                        self.cameraTokens.removeValue(forKey: id)
+                        self.frames.removeValue(forKey: .camera(id))
+                    }
+                    failures.append(device.localizedName)
+                    continue
+                }
+                cameraCaptures[id] = capture
+            } catch {
+                failures.append(device.localizedName)
+            }
+        }
+        return failures
+    }
+
+    func setLayout(_ layers: [VideoLayer]) {
+        writerQueue.async {
+            self.layers = layers
+            self.updateFrameTimer()
+        }
+    }
+
+    func attachScreen(_ stream: SCStream) throws {
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: writerQueue)
+        let id = ObjectIdentifier(stream)
+        writerQueue.async {
+            self.screenStreamID = id
+            self.frames.removeValue(forKey: .screen)
+        }
+    }
+
+    func detachScreen() {
+        writerQueue.async {
+            self.screenStreamID = nil
+            self.frames.removeValue(forKey: .screen)
+        }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, screenStreamID == ObjectIdentifier(stream),
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+                as? [[SCStreamFrameInfo: Any]],
+              let status = attachments.first?[.status] as? Int,
+              status == SCFrameStatus.complete.rawValue,
+              let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        receiveFrame(buffer, from: .screen)
+    }
+
+    private func receiveFrame(_ buffer: CVPixelBuffer, from source: VideoSourceID) {
+        frames[source] = Frame(buffer: buffer, capturedAt: DispatchTime.now().uptimeNanoseconds)
     }
 
     func startWriting(to url: URL, sampleRate: Double) throws {
@@ -83,7 +161,8 @@ final class VideoRecorder: NSObject, RecordedAudioSink, AVCaptureVideoDataOutput
             self.sessionStarted = false
             self.audioFrames = 0
             self.videoFrameCount = 0
-            self.firstVideoPTS = nil
+            self.startedAt = DispatchTime.now().uptimeNanoseconds
+            self.updateFrameTimer()
         }
     }
 
@@ -91,6 +170,7 @@ final class VideoRecorder: NSObject, RecordedAudioSink, AVCaptureVideoDataOutput
         await withCheckedContinuation { cont in
             writerQueue.async {
                 self.isWriting = false
+                self.updateFrameTimer()
                 let frames = self.videoFrameCount
                 let started = self.sessionStarted
                 self.videoInput?.markAsFinished()
@@ -125,6 +205,7 @@ final class VideoRecorder: NSObject, RecordedAudioSink, AVCaptureVideoDataOutput
     func abortWriting() {
         writerQueue.sync {
             self.isWriting = false
+            self.updateFrameTimer()
             self.videoInput?.markAsFinished()
             self.audioInput?.markAsFinished()
             self.writer?.cancelWriting()
@@ -140,80 +221,61 @@ final class VideoRecorder: NSObject, RecordedAudioSink, AVCaptureVideoDataOutput
         }
     }
 
-    func captureOutput(
-        _ output: AVCaptureOutput,
-        didOutput sampleBuffer: CMSampleBuffer,
-        from connection: AVCaptureConnection
-    ) {
-        writeVideo(sampleBuffer)
-    }
-
-    private func configureSession(deviceID: String?) throws {
-        let cameras = Self.cameras()
-        guard !cameras.isEmpty else {
-            throw Self.error(31, "No camera is available.")
-        }
-        let chosenID = (deviceID?.isEmpty == false ? deviceID : nil)
-            ?? cameras.first?.id
-        guard let chosenID,
-              let device = AVCaptureDevice(uniqueID: chosenID) ?? AVCaptureDevice.default(for: .video) else {
-            throw Self.error(31, "No camera is available.")
-        }
-
-        if captureSession.isRunning, currentDeviceID == device.uniqueID, deviceInput != nil {
+    private func updateFrameTimer() {
+        guard !layers.isEmpty || isWriting else {
+            frameTimer?.cancel()
+            frameTimer = nil
+            publishPreview(nil, liveSources: [])
             return
         }
+        guard frameTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: writerQueue)
+        timer.schedule(deadline: .now(), repeating: .nanoseconds(33_333_333), leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in self?.renderFrame() }
+        frameTimer = timer
+        timer.resume()
+    }
 
-        captureSession.beginConfiguration()
-        defer { captureSession.commitConfiguration() }
+    private func renderFrame() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let shouldPreview = now - lastPreviewTime >= 66_000_000
+        let shouldWrite = isWriting && videoInput?.isReadyForMoreMediaData == true
+        guard shouldPreview || shouldWrite else { return }
 
-        captureSession.sessionPreset = captureSession.canSetSessionPreset(.hd1280x720) ? .hd1280x720 : .high
-
-        if let deviceInput {
-            captureSession.removeInput(deviceInput)
-            self.deviceInput = nil
-        }
-        if captureSession.outputs.contains(videoOutput) {
-            captureSession.removeOutput(videoOutput)
-        }
-
-        let input = try AVCaptureDeviceInput(device: device)
-        guard captureSession.canAddInput(input) else {
-            throw Self.error(32, "Couldn't open \(device.localizedName).")
-        }
-        captureSession.addInput(input)
-        deviceInput = input
-        currentDeviceID = device.uniqueID
-
-        videoOutput.alwaysDiscardsLateVideoFrames = true
-        videoOutput.videoSettings = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
-        ]
-        videoOutput.setSampleBufferDelegate(self, queue: writerQueue)
-        guard captureSession.canAddOutput(videoOutput) else {
-            throw Self.error(32, "Couldn't start the camera capture output.")
-        }
-        captureSession.addOutput(videoOutput)
-        if let connection = videoOutput.connection(with: .video) {
-            if connection.isVideoMirroringSupported {
-                connection.automaticallyAdjustsVideoMirroring = true
+        var buffers: [VideoSourceID: CVPixelBuffer] = [:]
+        for layer in layers {
+            guard let frame = frames[layer.id] else { continue }
+            if layer.id == .screen || now - frame.capturedAt < 1_500_000_000 {
+                buffers[layer.id] = frame.buffer
             }
         }
 
-        let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
-        videoSize = CGSize(
-            width: CGFloat(max(2, Int(dims.width) & ~1)),
-            height: CGFloat(max(2, Int(dims.height) & ~1))
-        )
+        // Once a take has started, keep its timeline running through source changes.
+        let scene = buffers.isEmpty && videoFrameCount == 0 ? nil : VideoComposition.image(layers: layers, frames: buffers)
+        if shouldPreview {
+            lastPreviewTime = now
+            let image = buffers.isEmpty ? nil : scene.flatMap { scene in
+                let preview = scene.transformed(by: CGAffineTransform(scaleX: 1.0 / 3, y: 1.0 / 3))
+                return renderContext.createCGImage(preview, from: preview.extent)
+            }
+            publishPreview(image, liveSources: Set(buffers.keys))
+        }
+        if shouldWrite, let scene {
+            writeVideo(scene, at: now)
+        }
+    }
+
+    private func publishPreview(_ image: CGImage?, liveSources: Set<VideoSourceID>) {
+        DispatchQueue.main.async { [preview] in
+            preview.image = image
+            if preview.liveSources != liveSources { preview.liveSources = liveSources }
+        }
     }
 
     private func makeWriter(url: URL, sampleRate: Double) throws {
-        if FileManager.default.fileExists(atPath: url.path) {
-            try FileManager.default.removeItem(at: url)
-        }
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-        let width = Int(videoSize.width)
-        let height = Int(videoSize.height)
+        let width = Int(VideoComposition.size.width)
+        let height = Int(VideoComposition.size.height)
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: width,
@@ -295,20 +357,15 @@ final class VideoRecorder: NSObject, RecordedAudioSink, AVCaptureVideoDataOutput
         sessionStarted = true
     }
 
-    private func writeVideo(_ sampleBuffer: CMSampleBuffer) {
-        guard isWriting,
-              let writer, writer.status == .writing,
-              let videoInput, videoInput.isReadyForMoreMediaData,
-              let adaptor,
-              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        if firstVideoPTS == nil {
-            firstVideoPTS = pts
-        }
-        guard let firstVideoPTS else { return }
-        let relative = CMTimeSubtract(pts, firstVideoPTS)
+    private func writeVideo(_ image: CIImage, at now: UInt64) {
+        guard let writer, writer.status == .writing, let adaptor else { return }
         ensureSessionStarted()
-        if adaptor.append(pixelBuffer, withPresentationTime: relative) {
+        guard let pool = adaptor.pixelBufferPool else { return }
+        var buffer: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess, let buffer else { return }
+        renderContext.render(image, to: buffer, bounds: VideoComposition.bounds, colorSpace: colorSpace)
+        let timestamp = CMTime(value: Int64(now - startedAt), timescale: 1_000_000_000)
+        if adaptor.append(buffer, withPresentationTime: timestamp) {
             videoFrameCount += 1
         }
     }
@@ -316,13 +373,13 @@ final class VideoRecorder: NSObject, RecordedAudioSink, AVCaptureVideoDataOutput
     private func writeAudio(_ samples: [Float]) {
         guard isWriting,
               let writer, writer.status == .writing,
-              let audioInput, audioInput.isReadyForMoreMediaData,
-              let audioFormat else { return }
+              let audioInput, let audioFormat else { return }
         let count = samples.count
         guard count > 0 else { return }
         let rate = Int32(max(1, sampleRate.rounded()))
         let pts = CMTime(value: audioFrames, timescale: rate)
         audioFrames += Int64(count)
+        guard audioInput.isReadyForMoreMediaData else { return }
 
         var sampleBuffer: CMSampleBuffer?
         let status = samples.withUnsafeBytes { raw -> OSStatus in
@@ -369,7 +426,6 @@ final class VideoRecorder: NSObject, RecordedAudioSink, AVCaptureVideoDataOutput
         adaptor = nil
         audioFormat = nil
         sessionStarted = false
-        firstVideoPTS = nil
     }
 
     private static func audioOutputSettings(sampleRate: Double) -> [String: Any] {
@@ -394,5 +450,39 @@ final class VideoRecorder: NSObject, RecordedAudioSink, AVCaptureVideoDataOutput
 
     private static func error(_ code: Int, _ message: String) -> NSError {
         NSError(domain: "xzyqrn amp", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+}
+
+private final class VideoCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    let token = UUID()
+    let session = AVCaptureSession()
+    private let receive: (UUID, CVPixelBuffer) -> Void
+
+    init(device: AVCaptureDevice, queue: DispatchQueue, receive: @escaping (UUID, CVPixelBuffer) -> Void) throws {
+        self.receive = receive
+        super.init()
+        let input = try AVCaptureDeviceInput(device: device)
+        let output = AVCaptureVideoDataOutput()
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        guard session.canAddInput(input), session.canAddOutput(output) else {
+            throw NSError(domain: "xzyqrn amp", code: 32)
+        }
+        session.addInput(input)
+        if session.canSetSessionPreset(.hd1280x720) { session.sessionPreset = .hd1280x720 }
+        output.alwaysDiscardsLateVideoFrames = true
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        output.setSampleBufferDelegate(self, queue: queue)
+        session.addOutput(output)
+        if let connection = output.connection(with: .video), connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = false
+        }
+    }
+
+    func captureOutput(
+        _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection
+    ) {
+        if let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) { receive(token, buffer) }
     }
 }

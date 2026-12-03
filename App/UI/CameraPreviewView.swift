@@ -1,5 +1,4 @@
 import AppKit
-import AVFoundation
 import AVKit
 import SwiftUI
 
@@ -21,7 +20,7 @@ struct RecordModePicker: View {
         )
         .opacity(enabled ? 1 : 0.45)
         .disabled(!enabled)
-        .help("Audio writes a WAV take. Video adds the camera and keeps the same bass / mix recording.")
+        .help("Audio writes a WAV take. Video includes your selected cameras and screen with the amp audio.")
     }
 
     private func modeTab(_ mode: RecordMode, title: String, icon: String) -> some View {
@@ -47,182 +46,292 @@ struct RecordModePicker: View {
     }
 }
 
-struct DraggableCameraPreviewHost: View {
+struct VideoSourceMenu: View {
+    @EnvironmentObject private var session: AmpSession
+    var allowsScreenSharing = true
+
+    var body: some View {
+        Menu {
+            if session.cameras.isEmpty {
+                Text("No cameras detected")
+            }
+            ForEach(session.cameras) { camera in
+                Button {
+                    session.toggleCamera(camera.id)
+                } label: {
+                    if session.selectedCameraIDs.contains(camera.id) {
+                        Label(camera.name, systemImage: "checkmark")
+                    } else {
+                        Text(camera.name)
+                    }
+                }
+            }
+            if allowsScreenSharing {
+                Divider()
+                Button(session.isSharingScreen ? "Change screen or window…" : "Share screen or window…") {
+                    session.chooseScreen()
+                }
+                if session.isSharingScreen {
+                    Button("Stop sharing screen") { session.stopScreenSharing() }
+                }
+            }
+            Divider()
+            Button("Refresh cameras", action: session.refreshCameras)
+            Link("Set up iPhone camera…", destination: URL(string: "https://support.apple.com/en-us/102546")!)
+        } label: {
+            Label(allowsScreenSharing ? "Sources" : "Cameras", systemImage: allowsScreenSharing ? "video" : "camera")
+        }
+        .fixedSize()
+        .help("Select the cameras to include in video takes")
+    }
+}
+
+struct VideoPreviewHost: View {
     @EnvironmentObject private var session: AmpSession
     var placementID: String
     var bottomReserve: CGFloat
 
     var body: some View {
         if session.recordMode == .video {
-            DraggableCameraPreview(
-                session: session.cameraCaptureSession,
-                isRecording: session.isRecording,
-                cameraName: session.cameraPreviewOn ? session.selectedCameraName : "Starting camera…",
-                placementID: placementID
-            )
-            .padding(.trailing, 16)
-            .padding(.bottom, bottomReserve)
+            FloatingVideoPreview(placementID: placementID, bottomReserve: bottomReserve)
         }
     }
 }
 
-struct DraggableCameraPreview: View {
-    let session: AVCaptureSession
-    var isRecording: Bool
-    var cameraName: String
-    var placementID: String
-
-    @State private var offset: CGSize = .zero
-    @State private var dragStart: CGSize = .zero
-    @State private var isDragging = false
+private struct FloatingVideoPreview: View {
+    @EnvironmentObject private var session: AmpSession
+    let placementID: String
+    let bottomReserve: CGFloat
+    @State private var offset = CGSize.zero
+    @State private var moveStart: CGSize?
+    @State private var resizeStart: CGFloat?
+    @State private var width: CGFloat = 300
 
     var body: some View {
-        CameraPreviewCard(
-            session: session,
-            isRecording: isRecording,
-            cameraName: cameraName,
-            isDragging: isDragging
-        )
-        .offset(offset)
-        .highPriorityGesture(dragGesture)
-        .onHover { hovering in
-            guard !isDragging else { return }
-            if hovering {
-                NSCursor.openHand.set()
-            } else {
-                NSCursor.arrow.set()
+        GeometryReader { geometry in
+            let maxWidth = max(220, min(720, geometry.size.width - 32, (geometry.size.height - 64) * 16 / 9))
+            let previewWidth = min(width, maxWidth)
+            let height = previewWidth * 9 / 16 + 48
+            let dock = CGPoint(x: geometry.size.width - previewWidth - 16,
+                               y: geometry.size.height - height - bottomReserve)
+            let limit = CGPoint(x: geometry.size.width - previewWidth - 8, y: geometry.size.height - height - 8)
+            let origin = CGPoint(
+                x: min(max(8, dock.x + offset.width), limit.x),
+                y: min(max(8, dock.y + offset.height), limit.y)
+            )
+            VStack(spacing: 0) {
+                header
+                    .contentShape(Rectangle())
+                    .gesture(moveGesture(origin: origin, dock: dock, limit: limit))
+                scene
+                    .frame(width: previewWidth, height: previewWidth * 9 / 16)
+                footer(maxWidth: maxWidth)
+            }
+            .frame(width: previewWidth)
+            .background(AmpTheme.surfaceRaised)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8).strokeBorder(AmpTheme.lineStrong).allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(0.5), radius: 10, y: 4)
+            .position(x: origin.x + previewWidth / 2, y: origin.y + height / 2)
+        }
+        .onAppear {
+            let defaults = UserDefaults.standard
+            offset = CGSize(width: defaults.double(forKey: defaultsKey + ".w"),
+                            height: defaults.double(forKey: defaultsKey + ".h"))
+            if let storedWidth = defaults.object(forKey: defaultsKey + ".width") as? Double {
+                width = max(220, storedWidth)
             }
         }
-        .help("Drag to move the camera preview")
-        .onAppear(perform: restore)
     }
 
-    private var dragGesture: some Gesture {
-        DragGesture(minimumDistance: 1)
-            .onChanged { value in
-                if !isDragging {
-                    dragStart = offset
-                    isDragging = true
-                    NSCursor.closedHand.set()
+    private var header: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "line.3.horizontal")
+                .foregroundStyle(AmpTheme.faint)
+                .accessibilityHidden(true)
+            Text(session.isRecording ? "REC" : "Video preview")
+                .foregroundStyle(session.isRecording ? AmpTheme.danger : AmpTheme.text)
+            Spacer(minLength: 4)
+            if session.videoLayers.contains(where: { $0.id != .screen }) {
+                Button(action: session.resetVideoLayout) {
+                    Image(systemName: "arrow.counterclockwise")
                 }
-                offset = CGSize(
-                    width: dragStart.width + value.translation.width,
-                    height: dragStart.height + value.translation.height
-                )
+                .buttonStyle(.plain)
+                .foregroundStyle(AmpTheme.muted)
+                .accessibilityLabel("Reset camera layout")
+                .help("Reset camera layout")
+            }
+        }
+        .font(AmpTheme.label(10))
+        .padding(.horizontal, 8)
+        .frame(height: 28)
+        .help("Drag to move the preview")
+    }
+
+    private var scene: some View {
+        GeometryReader { geometry in
+            ZStack(alignment: .topLeading) {
+                Color.black
+                VideoSceneImage(feed: session.videoRecorder.preview)
+                if session.videoLayers.isEmpty {
+                    Text("Choose cameras or share a screen in Sources")
+                        .font(AmpTheme.caption(11))
+                        .foregroundStyle(AmpTheme.muted)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(8)
+                }
+                ForEach(session.videoLayers) { layer in
+                    VideoTileOverlay(layer: layer, canvas: geometry.size, feed: session.videoRecorder.preview) { frame in
+                        session.setCameraFrame(frame, for: layer.id)
+                    }
+                    .frame(width: layer.frame.width * geometry.size.width,
+                           height: layer.frame.height * geometry.size.height)
+                    .position(x: layer.frame.midX * geometry.size.width,
+                              y: layer.frame.midY * geometry.size.height)
+                }
+            }
+        }
+        .clipped()
+    }
+
+    private func footer(maxWidth: CGFloat) -> some View {
+        HStack {
+            Image(systemName: "arrow.up.right.and.arrow.down.left")
+                .padding(.horizontal, 8)
+                .frame(height: 20)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .onChanged { value in
+                        if resizeStart == nil { resizeStart = min(width, maxWidth) }
+                        width = min(maxWidth, max(220, (resizeStart ?? width) - value.translation.width))
+                    }
+                    .onEnded { _ in
+                        resizeStart = nil
+                        saveWidth()
+                    })
+                .accessibilityLabel("Resize preview")
+                .accessibilityAdjustableAction { direction in
+                    width = min(maxWidth, max(220, min(width, maxWidth) + (direction == .increment ? 40 : -40)))
+                    saveWidth()
+                }
+                .help("Drag the corner left or right to resize the preview")
+            Spacer(minLength: 0)
+            if let message = session.videoSourceMessage {
+                Text(message)
+                    .lineLimit(1)
+                    .help(message)
+                    .foregroundStyle(AmpTheme.warn)
+                    .padding(.trailing, 8)
+            }
+        }
+        .font(AmpTheme.caption(10))
+        .foregroundStyle(AmpTheme.muted)
+        .frame(height: 20)
+    }
+
+    private func moveGesture(origin: CGPoint, dock: CGPoint, limit: CGPoint) -> some Gesture {
+        DragGesture(minimumDistance: 1, coordinateSpace: .global)
+            .onChanged { value in
+                if moveStart == nil { moveStart = CGSize(width: origin.x, height: origin.y) }
+                guard let start = moveStart else { return }
+                offset = CGSize(width: min(max(8, start.width + value.translation.width), limit.x) - dock.x,
+                                height: min(max(8, start.height + value.translation.height), limit.y) - dock.y)
             }
             .onEnded { _ in
-                isDragging = false
-                NSCursor.openHand.set()
-                persist()
+                moveStart = nil
+                UserDefaults.standard.set(Double(offset.width), forKey: defaultsKey + ".w")
+                UserDefaults.standard.set(Double(offset.height), forKey: defaultsKey + ".h")
             }
     }
 
     private var defaultsKey: String { "xzyqrn.cameraPreviewOffset.\(placementID)" }
 
-    private func restore() {
-        let defaults = UserDefaults.standard
-        guard defaults.object(forKey: defaultsKey + ".w") != nil else { return }
-        offset = CGSize(
-            width: defaults.double(forKey: defaultsKey + ".w"),
-            height: defaults.double(forKey: defaultsKey + ".h")
-        )
-        dragStart = offset
-    }
-
-    private func persist() {
-        UserDefaults.standard.set(Double(offset.width), forKey: defaultsKey + ".w")
-        UserDefaults.standard.set(Double(offset.height), forKey: defaultsKey + ".h")
+    private func saveWidth() {
+        UserDefaults.standard.set(Double(width), forKey: defaultsKey + ".width")
     }
 }
 
-struct CameraPreviewCard: View {
-    let session: AVCaptureSession
-    var isRecording: Bool
-    var cameraName: String
-    var isDragging: Bool = false
+private struct VideoSceneImage: View {
+    let feed: VideoPreviewFeed
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(AmpTheme.faint)
-                Circle()
-                    .fill(isRecording ? AmpTheme.danger : AmpTheme.ok)
-                    .frame(width: 6, height: 6)
-                    .shadow(color: (isRecording ? AmpTheme.danger : AmpTheme.ok).opacity(0.85), radius: 4)
-                Text(isRecording ? "REC" : "CAM")
-                    .font(AmpTheme.label(8))
-                    .tracking(1.2)
-                    .foregroundStyle(AmpTheme.text)
-                Text(cameraName)
-                    .font(AmpTheme.caption(9))
-                    .foregroundStyle(AmpTheme.faint)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 28)
-            .background(AmpTheme.surfaceRaised)
-
-            CameraPreviewView(session: session)
-                .frame(width: 220, height: 124)
-                .background(AmpTheme.inset)
-        }
-        .frame(width: 220)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(isDragging ? AmpTheme.accent.opacity(0.7) : AmpTheme.lineStrong, lineWidth: 1)
+        if let image = feed.image {
+            Image(decorative: image, scale: 1)
+                .resizable()
                 .allowsHitTesting(false)
-        )
-        .shadow(color: .black.opacity(isDragging ? 0.55 : 0.38), radius: isDragging ? 18 : 12, y: 6)
-        .scaleEffect(isDragging ? 1.02 : 1)
-        .animation(.easeOut(duration: 0.12), value: isDragging)
-    }
-}
-
-struct CameraPreviewView: NSViewRepresentable {
-    let session: AVCaptureSession
-
-    func makeNSView(context: Context) -> CameraPreviewNSView {
-        let view = CameraPreviewNSView()
-        view.previewLayer.session = session
-        view.previewLayer.videoGravity = .resizeAspectFill
-        return view
-    }
-
-    func updateNSView(_ nsView: CameraPreviewNSView, context: Context) {
-        if nsView.previewLayer.session !== session {
-            nsView.previewLayer.session = session
         }
     }
 }
 
-final class CameraPreviewNSView: NSView {
-    let previewLayer = AVCaptureVideoPreviewLayer()
+private struct VideoTileOverlay: View {
+    let layer: VideoLayer
+    let canvas: CGSize
+    let feed: VideoPreviewFeed
+    let update: (CGRect) -> Void
+    @State private var startFrame: CGRect?
 
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        previewLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        previewLayer.videoGravity = .resizeAspectFill
-        layer = previewLayer
+    var body: some View {
+        let live = feed.liveSources.contains(layer.id)
+        ZStack {
+            if !live {
+                Text("Waiting for \(layer.title)")
+                    .font(AmpTheme.caption(10))
+                    .foregroundStyle(AmpTheme.muted)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .padding(5)
+                    .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
+            }
+            if case .camera = layer.id {
+                Rectangle()
+                    .strokeBorder(AmpTheme.lineStrong)
+                    .contentShape(Rectangle())
+                    .gesture(tileGesture(resizing: false))
+                    .help("Drag to move \(layer.title)")
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if case .camera = layer.id {
+                let size = min(21, max(10, canvas.height * layer.frame.height / 2))
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: min(9, size - 3), weight: .semibold))
+                    .foregroundStyle(AmpTheme.text)
+                    .frame(width: size + 4, height: size)
+                    .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 4))
+                    .padding(3)
+                    .contentShape(Rectangle())
+                    .gesture(tileGesture(resizing: true))
+                    .accessibilityLabel("Resize \(layer.title)")
+                    .accessibilityAdjustableAction { direction in
+                        resize(layer.frame, by: direction == .increment ? 0.06 : -0.06)
+                    }
+                    .help("Drag to resize \(layer.title) in the recording")
+            }
+        }
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
+    private func tileGesture(resizing: Bool) -> some Gesture {
+        DragGesture(minimumDistance: 1, coordinateSpace: .global)
+            .onChanged { value in
+                if startFrame == nil { startFrame = layer.frame }
+                guard let startFrame, canvas.width > 0, canvas.height > 0 else { return }
+                let dx = value.translation.width / canvas.width
+                let dy = value.translation.height / canvas.height
+                if resizing {
+                    resize(startFrame, by: abs(dx) >= abs(dy) ? dx : dy)
+                } else {
+                    update(startFrame.offsetBy(dx: dx, dy: dy))
+                }
+            }
+            .onEnded { _ in startFrame = nil }
     }
 
-    override func layout() {
-        super.layout()
-        previewLayer.frame = bounds
-    }
-
-    override var wantsDefaultClipping: Bool { false }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
+    private func resize(_ start: CGRect, by amount: CGFloat) {
+        let size = min(max(0.12, start.width + amount), 1)
+        update(CGRect(origin: start.origin, size: CGSize(width: size, height: size)))
     }
 }
 

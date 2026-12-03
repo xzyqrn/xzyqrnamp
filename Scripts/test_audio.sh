@@ -36,7 +36,7 @@ jq -e '
     length >= 16
     and any(.id == "raw-di")
     and any(.id == "vintage-clean")
-    and (map(select(.id == "practice")) | .[0] | .namOn == false and .irOn == false and .gateOn == false and .expanderOn == true and .eqOn == false and (.cleanAmpOn != true))
+    and (map(select(.id == "practice")) | .[0] | .namOn == false and .irOn == false and .gateOn == false and .expanderOn == true and .nrOn == false and .eqOn == false and (.cleanAmpOn != true))
     and (map(.id) | unique | length == length)
     and all(.[];
         (.inputGainDb >= -12 and .inputGainDb <= 24)

@@ -192,7 +192,7 @@ enum RecordingStore {
     static func newURL(mode: RecordMode = .audio) throws -> URL {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH-mm-ss"
-        let name = "Take \(formatter.string(from: Date())).\(mode.fileExtension)"
+        let name = "Take \(formatter.string(from: Date())) \(UUID().uuidString).\(mode.fileExtension)"
         return try directory().appendingPathComponent(name)
     }
 
@@ -238,5 +238,26 @@ enum RecordingStore {
 
     static func delete(_ take: RecordingTake) {
         try? FileManager.default.removeItem(at: take.url)
+    }
+
+    static func export(_ take: RecordingTake, to destination: URL) throws {
+        let source = take.url.standardizedFileURL.resolvingSymlinksInPath()
+        let target = destination.standardizedFileURL.resolvingSymlinksInPath()
+        guard source.path != target.path else { return }
+
+        let files = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard files.fileExists(atPath: destination.path, isDirectory: &isDirectory) else {
+            try files.copyItem(at: take.url, to: destination)
+            return
+        }
+        guard !isDirectory.boolValue else { throw CocoaError(.fileWriteFileExists) }
+
+        let staging = try files.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                    appropriateFor: destination, create: true)
+        defer { try? files.removeItem(at: staging) }
+        let stagedCopy = staging.appendingPathComponent(destination.lastPathComponent)
+        try files.copyItem(at: take.url, to: stagedCopy)
+        _ = try files.replaceItemAt(destination, withItemAt: stagedCopy, options: .usingNewMetadataOnly)
     }
 }

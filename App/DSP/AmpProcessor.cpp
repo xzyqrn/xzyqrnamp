@@ -734,6 +734,10 @@ void AmpProcessorSetGateOn(void *opaque, bool on) {
     if (auto *p = asProc(opaque))
         p->gateOn.store(on);
 }
+int AmpProcessorNoiseReductionLatencyFrames(void) {
+    return NoiseReduction::latencySamples();
+}
+
 void AmpProcessorSetNROn(void *opaque, bool on) {
     if (auto *p = asProc(opaque))
         p->nrOn.store(on);
@@ -989,6 +993,15 @@ AmpAudioFIFOStats AmpAudioFIFOGetStats(void *opaque) {
     stats.underflowFrames = fifo->underflowFrames.load(std::memory_order_relaxed);
     stats.availableFrames = AmpAudioFIFOAvailable(opaque);
     return stats;
+}
+
+int AmpAudioFIFOTargetFrames(int outputFrames, int inputBufferFrames, bool sharedClock) {
+    if (outputFrames <= 0)
+        return 0;
+    const int block = std::max(outputFrames, inputBufferFrames);
+    // A shared clock needs only one ready block. Independent callbacks need
+    // an extra output block to absorb timing and input batch-size differences.
+    return sharedClock ? block : block + outputFrames;
 }
 
 int AmpAudioFIFORequestFrames(int available, int outputFrames, int target, bool sharedClock) {

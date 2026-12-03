@@ -650,7 +650,7 @@ PBX = r"""// !$*UTF8*$!
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.music";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "Local bass amp. NAM engine by Steven Atkinson.";
 				INFOPLIST_KEY_NSAudioCaptureUsageDescription = "xzyqrn amp records everything playing to the selected output, including other apps, unless Bass only is on.";
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "xzyqrn amp needs the microphone / iRig input so it can hear your bass.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "xzyqrn amp uses audio input to monitor your instrument or drum module.";
 				INFOPLIST_KEY_NSPrincipalClass = NSApplication;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -684,7 +684,7 @@ PBX = r"""// !$*UTF8*$!
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.music";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "Local bass amp. NAM engine by Steven Atkinson.";
 				INFOPLIST_KEY_NSAudioCaptureUsageDescription = "xzyqrn amp records everything playing to the selected output, including other apps, unless Bass only is on.";
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "xzyqrn amp needs the microphone / iRig input so it can hear your bass.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "xzyqrn amp uses audio input to monitor your instrument or drum module.";
 				INFOPLIST_KEY_NSPrincipalClass = NSApplication;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",

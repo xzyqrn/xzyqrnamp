@@ -170,7 +170,12 @@ bool testRecorderState() {
 
 bool testFIFORequestFrames() {
     const bool ok =
-        AmpAudioFIFORequestFrames(256, 128, 256, true) == 128
+        AmpAudioFIFOTargetFrames(64, 64, true) == 64
+        && AmpAudioFIFOTargetFrames(64, 64, false) == 128
+        && AmpAudioFIFOTargetFrames(128, 128, true) == 128
+        && AmpAudioFIFOTargetFrames(128, 128, false) == 256
+        && AmpAudioFIFOTargetFrames(128, 512, false) == 640
+        && AmpAudioFIFORequestFrames(256, 128, 256, true) == 128
         && AmpAudioFIFORequestFrames(260, 128, 256, true) == 128
         && AmpAudioFIFORequestFrames(260, 128, 256, false) == 128
         && AmpAudioFIFORequestFrames(400, 128, 256, false) == 129

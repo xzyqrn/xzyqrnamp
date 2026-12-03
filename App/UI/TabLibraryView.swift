@@ -2,6 +2,17 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct TabLibraryView: View {
+    private static let tabContentTypes: [UTType] = [
+        .plainText,
+        .xml,
+        UTType(filenameExtension: "musicxml") ?? .xml,
+        UTType(filenameExtension: "gp") ?? .data,
+        UTType(filenameExtension: "gp3") ?? .data,
+        UTType(filenameExtension: "gp4") ?? .data,
+        UTType(filenameExtension: "gp5") ?? .data,
+        UTType(filenameExtension: "gpx") ?? .data,
+    ]
+
     @EnvironmentObject private var store: TabLibraryStore
     @State private var artist = ""
     @State private var song = ""
@@ -25,19 +36,9 @@ struct TabLibraryView: View {
         .frame(minWidth: 980, minHeight: 680)
         .fileImporter(
             isPresented: $showImporter,
-            allowedContentTypes: [
-                .plainText,
-                .xml,
-                UTType(filenameExtension: "musicxml") ?? .xml,
-                UTType(filenameExtension: "gp") ?? .data,
-                UTType(filenameExtension: "gp3") ?? .data,
-                UTType(filenameExtension: "gp4") ?? .data,
-                UTType(filenameExtension: "gp5") ?? .data,
-                UTType(filenameExtension: "gpx") ?? .data,
-            ],
-            allowsMultipleSelection: false
+            allowedContentTypes: Self.tabContentTypes
         ) { result in
-            if case .success(let urls) = result, let url = urls.first { store.importLocalFile(url) }
+            if case .success(let url) = result { store.importLocalFile(url) }
         }
         .alert(
             "Bass Tabs",

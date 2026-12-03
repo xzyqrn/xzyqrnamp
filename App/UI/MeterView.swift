@@ -75,24 +75,23 @@ struct VUMeter: View {
 }
 
 struct LevelPills: View {
-    let input: Double
-    let output: Double
-    let inClip: Bool
-    let outClip: Bool
+    let metrics: AmpLiveMetrics
     var compact: Bool = false
     var onClearClip: (() -> Void)? = nil
 
     var body: some View {
+        let levels = metrics.levels
+        let isClipping = levels.inputClip || levels.outputClip
         VStack(alignment: .leading, spacing: compact ? 5 : 10) {
-            VUMeter(level: input, clip: inClip, label: "IN", compact: compact)
+            VUMeter(level: levels.inputPeak, clip: levels.inputClip, label: "IN", compact: compact)
             HStack(alignment: .center, spacing: 8) {
-                VUMeter(level: output, clip: outClip, label: "OUT", compact: compact)
+                VUMeter(level: levels.outputPeak, clip: levels.outputClip, label: "OUT", compact: compact)
                 if let onClearClip {
                     Button("Clear", action: onClearClip)
                         .buttonStyle(StudioButton())
                         .fixedSize()
-                        .opacity(inClip || outClip ? 1 : 0)
-                        .disabled(!(inClip || outClip))
+                        .opacity(isClipping ? 1 : 0)
+                        .disabled(!isClipping)
                 }
             }
         }

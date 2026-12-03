@@ -275,7 +275,7 @@ struct AmpPreset: Identifiable, Codable, Hashable {
             name: "Practice Clean",
             inputGainDb: 0, outputGainDb: -3, gateThresholdDb: -40,
             bassDb: 0, midDb: 0, trebleDb: 0,
-            gateOn: false, expanderOn: true, nrOn: true, namOn: false, cleanAmpOn: false, irOn: false, eqOn: false,
+            gateOn: false, expanderOn: true, nrOn: false, namOn: false, cleanAmpOn: false, irOn: false, eqOn: false,
             namFile: "", irFile: "",
             compOn: false, compThresholdDb: -22, compRatio: 3.5, compMakeupDb: 0,
             utilityFilterOn: true, highPassHz: 25, lowPassHz: 16000,

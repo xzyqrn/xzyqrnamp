@@ -9,7 +9,18 @@ struct AudioDevice: Identifiable, Hashable {
     let hasOutput: Bool
     let transport: UInt32
 
+    var isWireless: Bool {
+        switch transport {
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+             kAudioDeviceTransportTypeAirPlay, kAudioDeviceTransportTypeContinuityCaptureWireless:
+            return true
+        default:
+            return false
+        }
+    }
+
     var isAnalogJack: Bool {
+        guard !isWireless else { return false }
         let n = name.lowercased()
         let u = uid.lowercased()
         if u.contains("headphoneinput") || u.contains("headphoneoutput") || u.contains("headset") {
@@ -31,7 +42,7 @@ struct AudioDevice: Identifiable, Hashable {
     }
 
     var isAnalogOutput: Bool {
-        hasOutput && (uid.lowercased().contains("headphoneoutput")
+        hasOutput && !isWireless && (uid.lowercased().contains("headphoneoutput")
             || name.lowercased().contains("headphone")
             || name.lowercased().contains("headset"))
     }
@@ -96,28 +107,38 @@ enum CoreAudioDevices {
         defaultDevice(kAudioHardwarePropertyDefaultOutputDevice)
     }
 
+    static func inputChannelCount(device: AudioDeviceID) -> Int {
+        channelCount(device, kAudioDevicePropertyScopeInput)
+    }
+
     static func preferredInputID(in devices: [AudioDevice]) -> AudioDeviceID {
         let system = defaultInputID()
-        if devices.contains(where: { $0.id == system && $0.hasInput && !$0.isLaptopMic }) {
+        let localInputs = devices.filter { $0.hasInput && !$0.isWireless }
+        if localInputs.contains(where: { $0.id == system && !$0.isLaptopMic }) {
             return system
         }
-        if let jack = devices.first(where: \.isAnalogInput) {
+        if let jack = localInputs.first(where: \.isAnalogInput) {
             return jack.id
         }
-        if let other = devices.first(where: { $0.hasInput && !$0.isLaptopMic }) {
+        if let other = localInputs.first(where: { !$0.isLaptopMic }) {
             return other.id
         }
+        if let builtIn = localInputs.first { return builtIn.id }
+        if devices.contains(where: { $0.id == system && $0.hasInput }) { return system }
         return devices.first(where: \.hasInput)?.id ?? system
     }
 
     static func preferredOutputID(in devices: [AudioDevice]) -> AudioDeviceID {
         let system = defaultOutputID()
-        if devices.contains(where: { $0.id == system && $0.hasOutput }) {
+        let localOutputs = devices.filter { $0.hasOutput && !$0.isWireless }
+        if localOutputs.contains(where: { $0.id == system }) {
             return system
         }
-        if let jack = devices.first(where: \.isAnalogOutput) {
+        if let jack = localOutputs.first(where: \.isAnalogOutput) {
             return jack.id
         }
+        if let local = localOutputs.first { return local.id }
+        if devices.contains(where: { $0.id == system && $0.hasOutput }) { return system }
         return devices.first(where: \.hasOutput)?.id ?? system
     }
 
@@ -215,15 +236,27 @@ enum CoreAudioDevices {
     }
 
     static func currentBufferFrameSize(device: AudioDeviceID) -> UInt32 {
-        var value: UInt32 = 0
+        uint32Property(device, kAudioDevicePropertyBufferFrameSize)
+    }
+
+    static func signalDelayFrames(device: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int {
+        let latency = uint32Property(device, kAudioDevicePropertyLatency, scope: scope)
+        let safety = uint32Property(device, kAudioDevicePropertySafetyOffset, scope: scope)
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyBufferFrameSize,
-            mScope: kAudioObjectPropertyScopeGlobal,
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value)
-        return value
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr, size > 0 else {
+            return Int(latency) + Int(safety)
+        }
+        var streams = [AudioStreamID](repeating: 0, count: Int(size) / MemoryLayout<AudioStreamID>.size)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &streams) == noErr else {
+            return Int(latency) + Int(safety)
+        }
+        let slowestStream = streams.map { uint32Property($0, kAudioStreamPropertyLatency) }.max() ?? 0
+        return Int(latency) + Int(safety) + Int(slowestStream)
     }
 
     /// Analog iRig levels are often buried by the macOS mic/headphone sliders.
@@ -416,15 +449,23 @@ enum CoreAudioDevices {
     }
 
     private static func transportType(_ id: AudioDeviceID) -> UInt32 {
+        uint32Property(id, kAudioDevicePropertyTransportType)
+    }
+
+    private static func uint32Property(
+        _ id: AudioObjectID,
+        _ selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
+    ) -> UInt32 {
         var value: UInt32 = 0
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyTransportType,
-            mScope: kAudioObjectPropertyScopeGlobal,
+            mSelector: selector,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
         var size = UInt32(MemoryLayout<UInt32>.size)
-        AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value)
-        return value
+        let status = AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value)
+        return status == noErr ? value : 0
     }
 
     private static func stringProperty(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String? {

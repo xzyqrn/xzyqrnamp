@@ -1,6 +1,41 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct AmpWorkspace: View {
+    @EnvironmentObject private var session: AmpSession
+    let drums: DrumAmpSession
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TopBar(mode: Binding(
+                get: { session.ampMode },
+                set: { mode in
+                    if session.selectAmpMode(mode), mode == .bass { drums.stop() }
+                }
+            ))
+            switch session.ampMode {
+            case .bass: AmpView()
+            case .drums: DrumAmpView(drums: drums, bass: session)
+            }
+        }
+        .background(AmpTheme.bg)
+        .preferredColorScheme(.dark)
+        .padding(.top, 22)
+        .frame(minWidth: 960, minHeight: 640)
+        .alert(
+            "xzyqrn amp",
+            isPresented: Binding(
+                get: { session.errorMessage != nil },
+                set: { if !$0 { session.errorMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { session.errorMessage = nil }
+        } message: {
+            Text(session.errorMessage ?? "")
+        }
+    }
+}
+
 struct AmpView: View {
     @EnvironmentObject private var session: AmpSession
     @State private var showImporter = false
@@ -12,7 +47,6 @@ struct AmpView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            TopBar()
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(spacing: 14) {
                     AmpPanel(
@@ -38,12 +72,8 @@ struct AmpView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             TransportBar()
         }
-        .background(AmpTheme.bg)
-        .preferredColorScheme(.dark)
-        .padding(.top, 22)
-        .frame(minWidth: 960, minHeight: 640)
         .overlay(alignment: .bottomTrailing) {
-            DraggableCameraPreviewHost(placementID: "amp", bottomReserve: 120)
+            VideoPreviewHost(placementID: "amp", bottomReserve: 120)
         }
         .modifier(AmpDialogs(
             showImporter: $showImporter,
@@ -88,17 +118,6 @@ private struct AmpDialogs: ViewModifier {
                 TextField("Name", text: $newPresetName)
                 Button("Save") { session.savePreset(named: newPresetName) }
                 Button("Cancel", role: .cancel) {}
-            }
-            .alert(
-                "xzyqrn amp",
-                isPresented: Binding(
-                    get: { session.errorMessage != nil },
-                    set: { if !$0 { session.errorMessage = nil } }
-                )
-            ) {
-                Button("OK", role: .cancel) { session.errorMessage = nil }
-            } message: {
-                Text(session.errorMessage ?? "")
             }
     }
 }

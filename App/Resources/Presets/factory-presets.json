@@ -10,7 +10,7 @@
     "trebleDb": 0.0,
     "gateOn": false,
     "expanderOn": true,
-    "nrOn": true,
+    "nrOn": false,
     "namOn": false,
     "cleanAmpOn": false,
     "irOn": false,

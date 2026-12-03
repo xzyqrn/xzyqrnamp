@@ -44,6 +44,7 @@ struct SettingsSheet: View {
                 Button("Apply to hardware") {
                     session.applyLiveSettings()
                 }
+                .disabled(session.ampMode != .bass)
                 Text(String(format: "Estimated path: %.0f Hz, %d samples, about %.1f ms.", session.hardwareSampleRate, session.hardwareBuffer, session.latencyMs))
                     .foregroundStyle(AmpTheme.muted)
                     .font(AmpTheme.caption(12))
@@ -60,37 +61,7 @@ struct SettingsSheet: View {
                 }
             }
 
-            Section("Input diagnostics") {
-                LabeledContent("Current input") {
-                    Text(String(format: "%.1f dBFS RMS", session.inputRmsDb))
-                        .font(AmpTheme.mono(12))
-                }
-                LabeledContent("Input peak") {
-                    Text(String(format: "%.1f dBFS", session.inputPeakDb))
-                        .font(AmpTheme.mono(12))
-                }
-                LabeledContent("Idle noise floor") {
-                    Text(String(format: "%.1f dBFS", session.noiseFloorDb))
-                        .font(AmpTheme.mono(12))
-                }
-                LabeledContent("Clipping") {
-                    Text(session.inputClip || session.outputClip ? "Yes" : "No")
-                        .font(AmpTheme.mono(12))
-                }
-                LabeledContent("Clock") {
-                    Text(session.clockCondition)
-                        .font(AmpTheme.mono(12))
-                }
-                Text(session.audioDiagnostic)
-                    .font(AmpTheme.caption(12))
-                    .foregroundStyle(session.noiseFloorDb > -50 ? AmpTheme.warn : AmpTheme.muted)
-                Text("Calibrate by playing as hard as you normally do, then muting the strings for a couple of seconds. Target hard peaks around −12 to −6 dBFS and an idle floor below −60 dBFS. The app does not change analog hardware gain for you.")
-                    .font(AmpTheme.caption(11))
-                    .foregroundStyle(AmpTheme.faint)
-                Text("Noise floor: below −70 excellent · −70 to −60 good · −60 to −50 usable · above −50 likely a hardware-path issue.")
-                    .font(AmpTheme.caption(11))
-                    .foregroundStyle(AmpTheme.faint)
-            }
+            InputDiagnosticsSection(metrics: session.liveMetrics)
 
             Section("Amp") {
                 Text("Practice Clean is a monitoring path, not BandLab’s guitar-amp + noise-suppression chain. If Clock says Analog duplex, analog in and headphones are locked together. If it says Separate devices, the engine still runs on this jack — that is normal for External Microphone + External Headphones.")
@@ -99,19 +70,13 @@ struct SettingsSheet: View {
             }
 
             Section("Recordings") {
-                Text("Audio takes are WAV files. Video takes are MOV files with the camera plus the same bass / mix audio, including Bass only.")
+                Text(session.ampMode == .drums
+                     ? "Drum takes capture the Drum Amp output. Video takes also include the selected cameras and screen."
+                     : "Audio takes are WAV files. Video takes are MOV files with the selected cameras and screen plus the same bass or mix audio.")
                     .font(AmpTheme.caption(12))
                     .foregroundStyle(AmpTheme.muted)
-                if !session.cameras.isEmpty {
-                    Picker("Camera", selection: Binding(
-                        get: { session.selectedCameraID },
-                        set: { session.selectCamera($0) }
-                    )) {
-                        ForEach(session.cameras) { camera in
-                            Text(camera.name).tag(camera.id)
-                        }
-                    }
-                    .disabled(session.isRecording || session.isFinishingRecording)
+                LabeledContent("Video sources") {
+                    VideoSourceMenu(allowsScreenSharing: false)
                 }
                 Button("Open recordings folder") {
                     session.revealRecordingsFolder()
@@ -123,6 +88,45 @@ struct SettingsSheet: View {
         .onAppear {
             session.refreshDevices()
             session.refreshCameras()
+        }
+    }
+}
+
+private struct InputDiagnosticsSection: View {
+    let metrics: AmpLiveMetrics
+
+    var body: some View {
+        let diagnostics = metrics.diagnostics
+        Section("Input diagnostics") {
+            LabeledContent("Current input") {
+                Text(String(format: "%.1f dBFS RMS", diagnostics.inputRmsDb))
+                    .font(AmpTheme.mono(12))
+            }
+            LabeledContent("Input peak") {
+                Text(String(format: "%.1f dBFS", diagnostics.inputPeakDb))
+                    .font(AmpTheme.mono(12))
+            }
+            LabeledContent("Idle noise floor") {
+                Text(String(format: "%.1f dBFS", diagnostics.noiseFloorDb))
+                    .font(AmpTheme.mono(12))
+            }
+            LabeledContent("Clipping") {
+                Text(diagnostics.clipping ? "Yes" : "No")
+                    .font(AmpTheme.mono(12))
+            }
+            LabeledContent("Clock") {
+                Text(diagnostics.clockCondition)
+                    .font(AmpTheme.mono(12))
+            }
+            Text(diagnostics.message)
+                .font(AmpTheme.caption(12))
+                .foregroundStyle(diagnostics.noiseFloorDb > -50 ? AmpTheme.warn : AmpTheme.muted)
+            Text("Calibrate by playing as hard as you normally do, then muting the strings for a couple of seconds. Target hard peaks around −12 to −6 dBFS and an idle floor below −60 dBFS. The app does not change analog hardware gain for you.")
+                .font(AmpTheme.caption(11))
+                .foregroundStyle(AmpTheme.faint)
+            Text("Noise floor: below −70 excellent · −70 to −60 good · −60 to −50 usable · above −50 likely a hardware-path issue.")
+                .font(AmpTheme.caption(11))
+                .foregroundStyle(AmpTheme.faint)
         }
     }
 }

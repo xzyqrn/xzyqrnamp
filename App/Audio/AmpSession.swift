@@ -3,6 +3,7 @@ import AVFoundation
 import Combine
 import CoreAudio
 import Foundation
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -18,28 +19,50 @@ private final class TakePlaybackDelegate: NSObject, AVAudioPlayerDelegate {
     }
 }
 
-private struct LiveMetrics {
-    var inputPeak: Double = 0
-    var outputPeak: Double = 0
-    var inputRmsDb: Double = -120
-    var inputPeakDb: Double = -120
-    var noiseFloorDb: Double = -120
-    var audioDiagnostic = "Power on, then stop playing for a moment to measure the input."
-    var inputClip = false
-    var outputClip = false
-    var tunerHz: Double = 0
-    var tunerConfidence: Double = 0
-    var recordElapsed: TimeInterval = 0
-    var recordPeak: Double = 0
-    var fifoAvailable: Int = 0
-    var fifoUnderflowFrames: UInt64 = 0
-    var fifoOverflowFrames: UInt64 = 0
-    var clockCondition = "Unknown"
+/// Observe these readings in the views that display them, independently of rig controls.
+@MainActor @Observable
+final class AmpLiveMetrics {
+    struct Levels: Equatable {
+        var inputPeak: Double = 0
+        var outputPeak: Double = 0
+        var inputClip = false
+        var outputClip = false
+    }
+
+    struct Pitch: Equatable {
+        var hz: Double = 0
+        var confidence: Double = 0
+    }
+
+    struct Recording: Equatable {
+        var elapsed: TimeInterval = 0
+        var peak: Double = 0
+    }
+
+    struct Diagnostics: Equatable {
+        var inputRmsDb: Double = -120
+        var inputPeakDb: Double = -120
+        var noiseFloorDb: Double = -120
+        var clipping = false
+        var clockCondition = "Unknown"
+        var message = "Power on, then stop playing for a moment to measure the input."
+    }
+
+    fileprivate(set) var levels = Levels()
+    fileprivate(set) var pitch = Pitch()
+    fileprivate(set) var recording = Recording()
+    fileprivate(set) var diagnostics = Diagnostics()
 }
 
 @MainActor
 final class AmpSession: ObservableObject {
+    enum AmpMode {
+        case bass, drums
+    }
+
+    @Published private(set) var ampMode: AmpMode = .bass
     @Published var isRunning = false
+    @Published private(set) var isDrumMonitoring = false
     @Published var status = "Off"
     @Published var errorMessage: String?
     @Published var devices: [AudioDevice] = []
@@ -67,7 +90,7 @@ final class AmpSession: ObservableObject {
     @Published var selectedCabinet = "bass-4x10.wav"
     @Published var gateOn = false
     @Published var expanderOn = true
-    @Published var nrOn = true
+    @Published var nrOn = false
     @Published var namOn = false
     @Published var cleanAmpOn = false
     @Published var irOn = false
@@ -125,21 +148,7 @@ final class AmpSession: ObservableObject {
     @Published var namPath: URL?
     @Published var irPath: URL?
 
-    @Published private var liveMetrics = LiveMetrics()
-    var inputPeak: Double { liveMetrics.inputPeak }
-    var outputPeak: Double { liveMetrics.outputPeak }
-    var inputRmsDb: Double { liveMetrics.inputRmsDb }
-    var inputPeakDb: Double { liveMetrics.inputPeakDb }
-    var noiseFloorDb: Double { liveMetrics.noiseFloorDb }
-    var audioDiagnostic: String { liveMetrics.audioDiagnostic }
-    var fifoAvailable: Int { liveMetrics.fifoAvailable }
-    var fifoUnderflowFrames: UInt64 { liveMetrics.fifoUnderflowFrames }
-    var fifoOverflowFrames: UInt64 { liveMetrics.fifoOverflowFrames }
-    var clockCondition: String { liveMetrics.clockCondition }
-    var inputClip: Bool { liveMetrics.inputClip }
-    var outputClip: Bool { liveMetrics.outputClip }
-    var tunerHz: Double { liveMetrics.tunerHz }
-    var tunerConfidence: Double { liveMetrics.tunerConfidence }
+    let liveMetrics = AmpLiveMetrics()
 
     @Published var presets: [AmpPreset] = AmpPreset.bundled
     @Published var selectedPresetID: String = AmpPreset.bundled.first?.id ?? "practice"
@@ -154,21 +163,34 @@ final class AmpSession: ObservableObject {
     private var lastTempoTap: TimeInterval?
 
     @Published var isRecording = false
-    var recordElapsed: TimeInterval { liveMetrics.recordElapsed }
-    var recordPeak: Double { liveMetrics.recordPeak }
     @Published var recordBassOnly = false
     @Published var recordMode: RecordMode = .audio
-    @Published var cameras: [CameraInfo] = []
-    @Published var selectedCameraID = ""
-    @Published var cameraPreviewOn = false
+    @Published private(set) var cameras: [CameraInfo] = []
+    @Published private(set) var selectedCameraIDs: [String] = []
+    @Published private(set) var isSharingScreen = false
+    @Published private(set) var videoLayers: [VideoLayer] = []
+    @Published private(set) var videoSourceMessage: String?
     @Published var isFinishingRecording = false
     @Published var takes: [RecordingTake] = []
     @Published var playingTakeID: String?
 
+    private var preferredCameraIDs: [String]?
+    private var cameraRevision = 0
+    private var videoFrames: [VideoSourceID: CGRect] = [:]
+
     let beatPlayer = BeatPlayer()
     let recorder = Recorder()
     let videoRecorder = VideoRecorder()
-    var cameraCaptureSession: AVCaptureSession { videoRecorder.captureSession }
+    private lazy var screenCapture = VideoScreenCapture(
+        recorder: videoRecorder,
+        onChange: { [weak self] sharing in
+            guard let self else { return }
+            self.isSharingScreen = sharing
+            self.updateVideoLayout()
+        },
+        onError: { [weak self] message in self?.errorMessage = message }
+    )
+    private var cameraObserver: NSKeyValueObservation?
     private let outputTap = SystemOutputTap()
     private var takePlayer: AVAudioPlayer?
     private var takePlaybackDelegate: TakePlaybackDelegate?
@@ -185,6 +207,7 @@ final class AmpSession: ObservableObject {
     private var renderState: AudioRenderState?
     private var analogAggregateID: AudioDeviceID = 0
     private var analogDuplexRoute = false
+    private var baseMonitoringFrames = 0
     private var lastFIFOUnderflowFrames: UInt64 = 0
     private var lastFIFOOverflowFrames: UInt64 = 0
     private var meterTimer: Timer?
@@ -202,6 +225,7 @@ final class AmpSession: ObservableObject {
     private static let lastIRBookmarkKey = "xzyqrn.lastIRBookmark"
     private static let recordModeKey = "xzyqrn.recordMode"
     private static let cameraIDKey = "xzyqrn.cameraID"
+    private static let cameraIDsKey = "xzyqrn.cameraIDs"
 
     var inputLabel: String {
         devices.first(where: { $0.id == inputDeviceID })?.displayName ?? "System input"
@@ -212,6 +236,11 @@ final class AmpSession: ObservableObject {
     }
 
     var jackHint: String? {
+        if let device = devices.first(where: {
+            ($0.id == inputDeviceID || $0.id == outputDeviceID) && $0.isWireless
+        }) {
+            return "\(device.name) adds wireless monitoring delay. For live playing, use a wired audio interface and headphones."
+        }
         let analogIn = devices.first(where: \.isAnalogInput)
         let analogOut = devices.first(where: \.isAnalogOutput)
         if analogIn == nil {
@@ -239,6 +268,9 @@ final class AmpSession: ObservableObject {
         adoptPreferredDevices()
         pushAllParams()
         takes = RecordingStore.loadAll()
+        cameraObserver = videoRecorder.cameraDiscovery.observe(\.devices) { @Sendable [weak self] _, _ in
+            Task { @MainActor in self?.refreshCameras() }
+        }
         restoreRecordPreferences()
         videoTakePanel.onClose = { [weak self] in
             self?.playingTakeID = nil
@@ -340,8 +372,7 @@ final class AmpSession: ObservableObject {
         }
     }
 
-    /// Start with the user's external system route, falling back to the analog
-    /// combo jack and finally to built-in devices.
+    /// Prefer local devices for live monitoring when the system route is wireless.
     private func adoptPreferredDevices() {
         inputDeviceID = CoreAudioDevices.preferredInputID(in: devices)
         outputDeviceID = CoreAudioDevices.preferredOutputID(in: devices)
@@ -355,17 +386,15 @@ final class AmpSession: ObservableObject {
             }
         }
         let inRate = CoreAudioDevices.currentSampleRate(device: inputDeviceID)
-        if inRate > 1 {
-            hardwareSampleRate = inRate
-        }
         let hwBuffer = CoreAudioDevices.currentBufferFrameSize(device: outputDeviceID)
         if hwBuffer > 0 {
             bufferSize = CoreAudioDevices.clampBuffer(bufferSize, device: outputDeviceID)
         }
+        updateHardwareTiming(sampleRate: inRate)
     }
 
     func requestPermissionAndBoot() async {
-        guard !isStarting else { return }
+        guard ampMode == .bass, !isStarting else { return }
         isStarting = true
         status = "Connecting…"
         defer { isStarting = false }
@@ -405,7 +434,7 @@ final class AmpSession: ObservableObject {
     }
 
     func togglePower() {
-        guard !isStarting else { return }
+        guard ampMode == .bass, !isStarting else { return }
         if isRunning {
             stop()
         } else {
@@ -459,10 +488,10 @@ final class AmpSession: ObservableObject {
             processor: processor,
             beatPlayer: beatPlayer,
             recorder: recorder,
-            preRollFrames: fifoPreRollFrames,
+            inputBufferFrames: Int(bufferFrames(for: routedInputDevice)),
             engineSampleRate: dspRate,
             inputChannel: inputChannel,
-            sharedClock: analogDuplexRoute || inputDeviceID == outputDeviceID
+            sharedClock: routeSharesClock
         )
         renderState = state
 
@@ -491,14 +520,7 @@ final class AmpSession: ObservableObject {
         engine.prepare()
         try engine.start()
         isRunning = true
-        hardwareSampleRate = dspRate
-        let routeDevice = analogAggregateID != 0 ? analogAggregateID : outputDeviceID
-        hardwareBuffer = CoreAudioDevices.currentBufferFrameSize(device: routeDevice)
-        if hardwareBuffer == 0 {
-            hardwareBuffer = CoreAudioDevices.currentBufferFrameSize(device: inputDeviceID)
-        }
-        if hardwareBuffer == 0 { hardwareBuffer = bufferSize }
-        updateEstimatedLatency()
+        updateHardwareTiming(sampleRate: dspRate)
         let routeName = analogDuplexRoute
             ? "analog duplex"
             : (devices.first(where: { $0.id == inputDeviceID })?.name ?? "Input")
@@ -558,7 +580,47 @@ final class AmpSession: ObservableObject {
     }
 
     func stop() {
-        stopEngineOnly()
+        stop(restoringRoute: nil)
+    }
+
+    func physicalAudioRoute(
+        _ route: (input: AudioDeviceID, output: AudioDeviceID)
+    ) -> (input: AudioDeviceID, output: AudioDeviceID) {
+        guard analogAggregateID != 0 else { return route }
+        return (route.input == analogAggregateID ? inputDeviceID : route.input,
+                route.output == analogAggregateID ? outputDeviceID : route.output)
+    }
+
+    func selectAmpMode(_ mode: AmpMode) -> Bool {
+        guard mode != ampMode else { return false }
+        guard !isRecording, !isFinishingRecording, recordOp == nil else {
+            errorMessage = "Finish the current take before switching amps."
+            return false
+        }
+        if mode == .drums {
+            do {
+                try stopForDrumAmp()
+            } catch {
+                errorMessage = error.localizedDescription
+                return false
+            }
+            stopTakePlayback()
+        }
+        ampMode = mode
+        return true
+    }
+
+    func stopForDrumAmp() throws {
+        guard !isRecording, !isFinishingRecording, recordOp == nil else { throw DrumAmpAudio.Failure.bassRecording }
+        guard !isStarting else { throw DrumAmpAudio.Failure.bassStarting }
+        guard isRunning || analogAggregateID != 0 else { return }
+        let route = physicalAudioRoute((CoreAudioDevices.defaultInputID(), CoreAudioDevices.defaultOutputID()))
+        stop(restoringRoute: route)
+    }
+
+    private func stop(restoringRoute: (input: AudioDeviceID, output: AudioDeviceID)?) {
+        reconnectTask?.cancel()
+        stopEngineOnly(restoringRoute: restoringRoute)
         status = "Off"
     }
 
@@ -570,6 +632,7 @@ final class AmpSession: ObservableObject {
     func applyLiveSettings() {
         guard !isStarting else { return }
         Task {
+            guard ampMode == .bass, !isStarting else { return }
             let wasRunning = isRunning
             isStarting = true
             status = "Applying audio route…"
@@ -581,16 +644,11 @@ final class AmpSession: ObservableObject {
                     try await startEngine()
                 } else {
                     try applyHardware()
-                    hardwareSampleRate = CoreAudioDevices.currentSampleRate(device: outputDeviceID)
-                    if hardwareSampleRate < 1 {
-                        hardwareSampleRate = CoreAudioDevices.currentSampleRate(device: inputDeviceID)
+                    var routeRate = CoreAudioDevices.currentSampleRate(device: routedOutputDevice)
+                    if routeRate < 1 {
+                        routeRate = CoreAudioDevices.currentSampleRate(device: routedInputDevice)
                     }
-                    hardwareBuffer = CoreAudioDevices.currentBufferFrameSize(device: outputDeviceID)
-                    if hardwareBuffer == 0 {
-                        hardwareBuffer = CoreAudioDevices.currentBufferFrameSize(device: inputDeviceID)
-                    }
-                    if hardwareBuffer == 0 { hardwareBuffer = bufferSize }
-                    updateEstimatedLatency()
+                    updateHardwareTiming(sampleRate: routeRate)
                     status = "Off"
                     errorMessage = nil
                 }
@@ -654,6 +712,7 @@ final class AmpSession: ObservableObject {
         beatPlayer.volume = Float(beatVolume)
         beatPlayer.playing = beatOn && isRunning
         recorder.recordBassOnly = recordBassOnly
+        updateEstimatedLatency()
     }
 
     @discardableResult
@@ -756,10 +815,9 @@ final class AmpSession: ObservableObject {
 
     func clearClips() {
         AmpProcessorClearClips(processor)
-        var next = liveMetrics
-        next.inputClip = false
-        next.outputClip = false
-        liveMetrics = next
+        liveMetrics.levels.inputClip = false
+        liveMetrics.levels.outputClip = false
+        liveMetrics.diagnostics.clipping = false
     }
 
     func applyPreset(_ preset: AmpPreset) {
@@ -1111,14 +1169,41 @@ final class AmpSession: ObservableObject {
         }
     }
 
-    private var fifoPreRollFrames: Int {
-        Int(max(bufferSize * 2, 256))
+    private var routedInputDevice: AudioDeviceID {
+        analogAggregateID == 0 ? inputDeviceID : analogAggregateID
+    }
+
+    private var routedOutputDevice: AudioDeviceID {
+        analogAggregateID == 0 ? outputDeviceID : analogAggregateID
+    }
+
+    private var routeSharesClock: Bool {
+        routedInputDevice == routedOutputDevice
+    }
+
+    private func bufferFrames(for device: AudioDeviceID) -> UInt32 {
+        let frames = CoreAudioDevices.currentBufferFrameSize(device: device)
+        return frames > 0 ? frames : bufferSize
+    }
+
+    private func updateHardwareTiming(sampleRate: Double) {
+        if sampleRate > 1 { hardwareSampleRate = sampleRate }
+        let inputBuffer = bufferFrames(for: routedInputDevice)
+        let outputBuffer = bufferFrames(for: routedOutputDevice)
+        hardwareBuffer = outputBuffer
+        let target = AmpAudioFIFOTargetFrames(Int32(outputBuffer), Int32(inputBuffer), routeSharesClock)
+        let queuedFrames = Int(target) - Int(outputBuffer)
+        baseMonitoringFrames = Int(inputBuffer) + Int(outputBuffer) + queuedFrames
+            + CoreAudioDevices.signalDelayFrames(device: routedInputDevice, scope: kAudioDevicePropertyScopeInput)
+            + CoreAudioDevices.signalDelayFrames(device: routedOutputDevice, scope: kAudioDevicePropertyScopeOutput)
+        updateEstimatedLatency()
     }
 
     private func updateEstimatedLatency() {
-        let preRoll = Double(fifoPreRollFrames)
-        latencyMs = 1000.0 * (Double(hardwareBuffer) * 2.0 + preRoll) / max(hardwareSampleRate, 1)
-        latencyIsEstimated = true
+        guard baseMonitoringFrames > 0 else { return }
+        let noiseReductionFrames = nrOn && !bypass ? Int(AmpProcessorNoiseReductionLatencyFrames()) : 0
+        let estimate = 1000 * Double(baseMonitoringFrames + noiseReductionFrames) / hardwareSampleRate
+        if latencyMs != estimate { latencyMs = estimate }
     }
 
     private func check(_ status: OSStatus, action: String) throws {
@@ -1147,29 +1232,31 @@ final class AmpSession: ObservableObject {
 
     private func startMetering() {
         meterTimer?.invalidate()
-        meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 24.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+        let timer = Timer(timeInterval: 1.0 / 24.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
                 self?.tickMeters()
             }
         }
+        meterTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func tickMeters() {
         let meters = AmpProcessorGetMeters(processor)
-        var next = liveMetrics
-        next.inputPeak = Double(meters.inputPeak)
-        next.outputPeak = Double(meters.outputPeak)
+        let levels = AmpLiveMetrics.Levels(
+            inputPeak: Double(meters.inputPeak), outputPeak: Double(meters.outputPeak),
+            inputClip: meters.inputClip, outputClip: meters.outputClip
+        )
+        if levels != liveMetrics.levels { liveMetrics.levels = levels }
+        let pitch = AmpLiveMetrics.Pitch(hz: Double(meters.tunerHz), confidence: Double(meters.tunerConfidence))
+        if pitch != liveMetrics.pitch { liveMetrics.pitch = pitch }
+        refreshRecordingMetrics()
+
+        var next = liveMetrics.diagnostics
         next.inputRmsDb = Double(meters.inputRmsDb)
         next.inputPeakDb = Double(meters.inputPeakDb)
         next.noiseFloorDb = Double(meters.noiseFloorDb)
-        next.inputClip = meters.inputClip
-        next.outputClip = meters.outputClip
-        next.tunerHz = Double(meters.tunerHz)
-        next.tunerConfidence = Double(meters.tunerConfidence)
-        if isRecording {
-            next.recordElapsed = recorder.elapsed
-            next.recordPeak = Double(recorder.peak)
-        }
+        next.clipping = meters.inputClip || meters.outputClip
 
         if analogDuplexRoute {
             next.clockCondition = "Analog duplex · one clock"
@@ -1180,36 +1267,33 @@ final class AmpSession: ObservableObject {
         }
         if let renderState {
             let fifo = renderState.fifoStats()
-            next.fifoAvailable = Int(fifo.availableFrames)
-            next.fifoUnderflowFrames = fifo.underflowFrames
-            next.fifoOverflowFrames = fifo.overflowFrames
             let underflowDelta = fifo.underflowFrames &- lastFIFOUnderflowFrames
             let overflowDelta = fifo.overflowFrames &- lastFIFOOverflowFrames
             if underflowDelta > UInt64(max(hardwareBuffer, 64)) {
-                next.audioDiagnostic = "Output is starving: raise the buffer to 256 or 512 samples. This causes clicks, not cable hiss."
+                next.message = "Output is starving: raise the buffer to 256 or 512 samples. This causes clicks, not cable hiss."
             } else if overflowDelta > UInt64(max(hardwareBuffer, 64)) {
-                next.audioDiagnostic = "Input and output clocks are drifting. Use the same interface for both."
+                next.message = "Input and output clocks are drifting. Use the same interface for both."
             } else if meters.inputClip {
-                next.audioDiagnostic = "The analog input is clipping. Lower the bass/interface output or input level."
-            } else if next.tunerConfidence > 0.2, next.tunerHz > 47, next.tunerHz < 53 {
-                next.audioDiagnostic = String(format: "Idle input is 50 Hz mains hum (tuner %.1f Hz), not a bass note. Unplug the charger to compare. Practice Clean notches 50/60 Hz so this does not hold the path open.", next.tunerHz)
-            } else if next.tunerConfidence > 0.2, next.tunerHz > 57, next.tunerHz < 63 {
-                next.audioDiagnostic = String(format: "Idle input is 60 Hz mains hum (tuner %.1f Hz), not a bass note. Unplug the charger to compare. Practice Clean notches 50/60 Hz so this does not hold the path open.", next.tunerHz)
+                next.message = "The analog input is clipping. Lower the bass/interface output or input level."
+            } else if pitch.confidence > 0.2, pitch.hz > 47, pitch.hz < 53 {
+                next.message = String(format: "Idle input is 50 Hz mains hum (tuner %.1f Hz), not a bass note. Unplug the charger to compare. Practice Clean notches 50/60 Hz so this does not hold the path open.", pitch.hz)
+            } else if pitch.confidence > 0.2, pitch.hz > 57, pitch.hz < 63 {
+                next.message = String(format: "Idle input is 60 Hz mains hum (tuner %.1f Hz), not a bass note. Unplug the charger to compare. Practice Clean notches 50/60 Hz so this does not hold the path open.", pitch.hz)
             } else if next.noiseFloorDb > -50 {
-                next.audioDiagnostic = "Hardware path likely noisy. Check bass, cable, iRig, grounding, charger, and input gain."
+                next.message = "Hardware path likely noisy. Check bass, cable, iRig, grounding, charger, and input gain."
             } else if next.noiseFloorDb > -60 {
-                next.audioDiagnostic = "Usable but noisy analog floor. Try another cable and unplug the Mac charger as a comparison."
+                next.message = "Usable but noisy analog floor. Try another cable and unplug the Mac charger as a comparison."
             } else if next.noiseFloorDb > -70 {
-                next.audioDiagnostic = "Good analog noise floor. Remaining hiss is more likely hardware than the Practice Clean path."
+                next.message = "Good analog noise floor. Remaining hiss is more likely hardware than the Practice Clean path."
             } else if next.noiseFloorDb > -115 {
-                next.audioDiagnostic = "Excellent analog noise floor."
+                next.message = "Excellent analog noise floor."
             } else {
-                next.audioDiagnostic = "Measuring idle input… stop playing for about one second."
+                next.message = "Measuring idle input… stop playing for about one second."
             }
             lastFIFOUnderflowFrames = fifo.underflowFrames
             lastFIFOOverflowFrames = fifo.overflowFrames
         }
-        liveMetrics = next
+        if next != liveMetrics.diagnostics { liveMetrics.diagnostics = next }
     }
 
     func applyPedalPreset(_ preset: PedalFactoryPreset) {
@@ -1287,11 +1371,32 @@ final class AmpSession: ObservableObject {
     }
 
     func toggleBeat() {
+        guard ampMode == .bass else { return }
         beatOn.toggle()
         beatPlayer.playing = beatOn && isRunning
         if beatOn && !isRunning {
             togglePower()
         }
+    }
+
+    var canRecord: Bool { ampMode == .bass ? isRunning : isDrumMonitoring }
+
+    func drumMonitoringStarted(sampleRate: Double) {
+        recorder.prepare(sampleRate: sampleRate)
+        isDrumMonitoring = true
+    }
+
+    func drumMonitoringStopped() {
+        isDrumMonitoring = false
+        if isRecording {
+            enqueueRecordOp { await self.stopRecordingAndFinalize() }
+        }
+    }
+
+    func refreshRecordingMetrics() {
+        guard isRecording else { return }
+        let recording = AmpLiveMetrics.Recording(elapsed: recorder.elapsed, peak: Double(recorder.peak))
+        if recording != liveMetrics.recording { liveMetrics.recording = recording }
     }
 
     func toggleRecord() {
@@ -1304,8 +1409,8 @@ final class AmpSession: ObservableObject {
             stopAfterStart = true
             return
         }
-        guard isRunning else {
-            errorMessage = "Power on before recording."
+        guard canRecord else {
+            errorMessage = ampMode == .drums ? "Start monitoring before recording." : "Power on before recording."
             return
         }
         stopAfterStart = false
@@ -1313,40 +1418,90 @@ final class AmpSession: ObservableObject {
     }
 
     func setRecordMode(_ mode: RecordMode) {
-        guard mode != recordMode, !isRecording, !isFinishingRecording else { return }
+        guard mode != recordMode, !isRecording, !isFinishingRecording, recordOp == nil else { return }
         recordMode = mode
         UserDefaults.standard.set(mode.rawValue, forKey: Self.recordModeKey)
         if mode == .video {
             Task { await prepareVideoMode() }
         } else {
-            cameraPreviewOn = false
-            videoRecorder.stopSession()
+            stopVideoSources()
         }
     }
 
-    func selectCamera(_ id: String) {
-        selectedCameraID = id
-        UserDefaults.standard.set(id, forKey: Self.cameraIDKey)
-        guard recordMode == .video, !isRecording, !isFinishingRecording else { return }
-        Task { await prepareVideoMode() }
+    func toggleCamera(_ id: String) {
+        guard cameras.contains(where: { $0.id == id }) else { return }
+        var selection = selectedCameraIDs
+        if let index = selection.firstIndex(of: id) {
+            selection.remove(at: index)
+        } else {
+            selection.append(id)
+        }
+        preferredCameraIDs = selection
+        UserDefaults.standard.set(selection, forKey: Self.cameraIDsKey)
+        refreshCameras()
     }
 
     func refreshCameras() {
-        cameras = VideoRecorder.cameras()
-        if cameras.contains(where: { $0.id == selectedCameraID }) { return }
-        if let saved = UserDefaults.standard.string(forKey: Self.cameraIDKey),
-           cameras.contains(where: { $0.id == saved }) {
-            selectedCameraID = saved
-            return
-        }
-        selectedCameraID = cameras.first?.id ?? ""
+        updateCameraList()
+        guard recordMode == .video else { return }
+        updateVideoLayout()
+        Task { await prepareVideoMode(presentErrors: false) }
     }
 
-    var selectedCameraName: String {
-        cameras.first(where: { $0.id == selectedCameraID })?.name ?? "Camera"
+    private func updateCameraList() {
+        let available = videoRecorder.cameras()
+        if cameras != available { cameras = available }
+        let preferred = preferredCameraIDs?.filter { id in available.contains(where: { $0.id == id }) } ?? []
+        let ids = preferred.isEmpty && preferredCameraIDs != []
+            ? Array(available.map(\.id).prefix(1)) : preferred
+        if ids != selectedCameraIDs {
+            selectedCameraIDs = ids
+            cameraRevision += 1
+        }
+    }
+
+    func chooseScreen() {
+        guard recordMode == .video else { return }
+        screenCapture.choose()
+    }
+
+    func stopScreenSharing() {
+        screenCapture.stop()
+    }
+
+    func setCameraFrame(_ frame: CGRect, for id: VideoSourceID) {
+        guard case .camera = id, videoLayers.contains(where: { $0.id == id }) else { return }
+        videoFrames[id] = VideoComposition.cameraFrame(frame)
+        updateVideoLayout()
+    }
+
+    func resetVideoLayout() {
+        videoFrames.removeAll()
+        updateVideoLayout()
+    }
+
+    private func updateVideoLayout() {
+        let next = VideoComposition.layout(
+            cameras: selectedCameraIDs.compactMap { id in cameras.first { $0.id == id } },
+            showsScreen: isSharingScreen,
+            frames: videoFrames
+        )
+        guard videoLayers != next else { return }
+        videoLayers = next
+        videoRecorder.setLayout(next)
+    }
+
+    private func stopVideoSources() {
+        cameraRevision += 1
+        screenCapture.stop()
+        videoRecorder.stopCameras()
+        videoRecorder.setLayout([])
+        videoLayers = []
+        videoSourceMessage = nil
     }
 
     func applyRecordSource() {
+        guard ampMode == .bass else { return }
         recorder.recordBassOnly = recordBassOnly
         guard isRecording else { return }
         if recordBassOnly {
@@ -1418,10 +1573,7 @@ final class AmpSession: ObservableObject {
         panel.begin { [weak self] response in
             guard response == .OK, let dest = panel.url else { return }
             do {
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    try FileManager.default.removeItem(at: dest)
-                }
-                try FileManager.default.copyItem(at: take.url, to: dest)
+                try RecordingStore.export(take, to: dest)
             } catch {
                 Task { @MainActor in
                     self?.errorMessage = error.localizedDescription
@@ -1440,13 +1592,13 @@ final class AmpSession: ObservableObject {
 
     private func startRecording() async {
         do {
-            guard isRunning else {
+            guard canRecord else {
                 stopAfterStart = false
                 return
             }
             if recordMode == .video {
-                await prepareVideoMode(presentErrors: true)
-                guard isRunning, cameraPreviewOn else {
+                let hasVideoSource = await prepareVideoMode()
+                guard canRecord, recordMode == .video, hasVideoSource else {
                     stopAfterStart = false
                     return
                 }
@@ -1455,7 +1607,7 @@ final class AmpSession: ObservableObject {
             let audioURL = recordMode == .video
                 ? RecordingStore.temporaryAudioURL(matching: takeURL)
                 : takeURL
-            recorder.recordBassOnly = recordBassOnly
+            recorder.recordBassOnly = ampMode == .drums || recordBassOnly
             if recordMode == .video {
                 recorder.videoSink = videoRecorder
                 try videoRecorder.startWriting(to: takeURL, sampleRate: recorder.sampleRate)
@@ -1468,10 +1620,7 @@ final class AmpSession: ObservableObject {
             audioIsTemporary = recordMode == .video
             isRecording = true
             errorMessage = nil
-            var next = liveMetrics
-            next.recordElapsed = 0
-            next.recordPeak = 0
-            liveMetrics = next
+            liveMetrics.recording = .init()
             beginSystemOutputCaptureIfNeeded()
             if stopAfterStart {
                 stopAfterStart = false
@@ -1495,11 +1644,10 @@ final class AmpSession: ObservableObject {
         recorder.stop()
         recorder.videoSink = nil
         isRecording = false
-        var next = liveMetrics
-        next.recordElapsed = recorder.elapsed
-        liveMetrics = next
+        liveMetrics.recording.elapsed = recorder.elapsed
         await finalizeVideoTake()
         isFinishingRecording = false
+        refreshCameras()
         takes = RecordingStore.loadAll()
     }
 
@@ -1527,7 +1675,7 @@ final class AmpSession: ObservableObject {
                 await promoteAudioTake(from: audioURL, fallbackName: videoURL)
             }
             try? FileManager.default.removeItem(at: videoURL)
-            errorMessage = "No camera frames arrived. Saved an audio take instead."
+            errorMessage = "No video frames arrived. Saved an audio take instead."
         case .failed(let message):
             if let audioURL {
                 await promoteAudioTake(from: audioURL, fallbackName: videoURL)
@@ -1552,24 +1700,32 @@ final class AmpSession: ObservableObject {
         }
     }
 
-    func prepareVideoMode(presentErrors: Bool = true) async {
-        refreshCameras()
-        guard await requestCameraAccess() else {
-            cameraPreviewOn = false
-            if presentErrors {
-                errorMessage = "Camera access is off. Enable it in System Settings → Privacy & Security → Camera, or switch REC to Audio."
-            }
-            return
+    @discardableResult
+    func prepareVideoMode(presentErrors: Bool = true) async -> Bool {
+        guard recordMode == .video else { return false }
+        updateCameraList()
+        updateVideoLayout()
+        let revision = cameraRevision
+        let ids = selectedCameraIDs
+        let granted = ids.isEmpty ? true : await requestCameraAccess()
+        guard revision == cameraRevision, recordMode == .video else { return false }
+        let failures = await videoRecorder.configureCameras(granted ? ids : [])
+        guard revision == cameraRevision, recordMode == .video else { return false }
+
+        let message: String?
+        if !granted {
+            message = "Camera access is off. Enable it in System Settings → Privacy & Security → Camera."
+        } else if !failures.isEmpty {
+            message = "Couldn’t open " + failures.joined(separator: ", ") + "."
+        } else {
+            message = nil
         }
-        do {
-            try await videoRecorder.ensureRunning(deviceID: selectedCameraID.isEmpty ? nil : selectedCameraID)
-            cameraPreviewOn = true
-        } catch {
-            cameraPreviewOn = false
-            if presentErrors {
-                errorMessage = error.localizedDescription
-            }
+        if videoSourceMessage != message { videoSourceMessage = message }
+        let hasSource = isSharingScreen || (granted && ids.count > failures.count)
+        if !hasSource && presentErrors && (message != nil || recordOp != nil) {
+            errorMessage = message ?? "Select a camera or share a screen under Video → Sources."
         }
+        return hasSource
     }
 
     private func requestCameraAccess() async -> Bool {
@@ -1594,11 +1750,16 @@ final class AmpSession: ObservableObject {
            let mode = RecordMode(rawValue: raw) {
             recordMode = mode
         }
-        refreshCameras()
+        if let ids = UserDefaults.standard.stringArray(forKey: Self.cameraIDsKey) {
+            preferredCameraIDs = ids
+        } else if let id = UserDefaults.standard.string(forKey: Self.cameraIDKey), !id.isEmpty {
+            preferredCameraIDs = [id]
+        }
+        updateCameraList()
     }
 
     private func beginSystemOutputCaptureIfNeeded() {
-        guard isRecording, !recordBassOnly else {
+        guard ampMode == .bass, isRecording, !recordBassOnly else {
             outputTap.stop()
             return
         }
@@ -1616,7 +1777,7 @@ final class AmpSession: ObservableObject {
         }
     }
 
-    private func stopEngineOnly() {
+    private func stopEngineOnly(restoringRoute: (input: AudioDeviceID, output: AudioDeviceID)? = nil) {
         outputTap.stop()
         if isRecording {
             isFinishingRecording = pendingVideoURL != nil
@@ -1626,6 +1787,7 @@ final class AmpSession: ObservableObject {
             Task { @MainActor in
                 await self.finalizeVideoTake()
                 self.isFinishingRecording = false
+                self.refreshCameras()
                 self.takes = RecordingStore.loadAll()
             }
         }
@@ -1639,12 +1801,17 @@ final class AmpSession: ObservableObject {
         self.sinkNode = nil
         self.sourceNode = nil
         self.renderState = nil
+        lastFIFOUnderflowFrames = 0
+        lastFIFOOverflowFrames = 0
         analogDuplexRoute = false
         analogAggregateID = 0
         CoreAudioDevices.destroyAnalogAggregate()
-        _ = CoreAudioDevices.setDefaultInput(inputDeviceID)
-        _ = CoreAudioDevices.setDefaultOutput(outputDeviceID)
+        _ = CoreAudioDevices.setDefaultInput(restoringRoute?.input ?? inputDeviceID)
+        _ = CoreAudioDevices.setDefaultOutput(restoringRoute?.output ?? outputDeviceID)
         isRunning = false
-        liveMetrics = LiveMetrics()
+        liveMetrics.levels = .init()
+        liveMetrics.pitch = .init()
+        liveMetrics.recording = .init()
+        liveMetrics.diagnostics = .init()
     }
 }
